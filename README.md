@@ -150,6 +150,16 @@ In the Cline extension settings (cline_mcp_settings.json):
 }
 ```
 
+### Agent skill
+
+This repo ships an agent skill at `skills/sv-registry/SKILL.md`. It teaches agents when to use this MCP, the discover to search to item to resolve to screenshot flow, and the error codes. Install it globally by symlinking that folder into your agent's skill directory so repo updates stay live. For OpenCode and compatible agents:
+
+```sh
+ln -s /absolute/path/to/sv-registry-mcp/skills/sv-registry ~/.agents/skills/sv-registry
+```
+
+Adjust the link target for other agents' skill directories (for example `~/.claude/skills/` for Claude Code).
+
 Some clients also accept a cwd field. Set it to your workspace folder if yours does, so sv-registry.config.json loads from there.
 ## Actions
 
