@@ -33,5 +33,12 @@
     "fetchedAt": "2026-12-13T14:03:47.382Z",
     "status": 200,
     "bytes": 151427
+  },
+  {
+    "file": "official-index.json",
+    "url": "https://www.shadcn-svelte.com/registry/index.json",
+    "fetchedAt": "2026-12-13T14:12:33.239Z",
+    "status": 200,
+    "bytes": 33244
   }
 ]

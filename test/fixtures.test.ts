@@ -6,7 +6,7 @@ const fixturesDir = join(import.meta.dir, "fixtures");
 const fixturePath = (name: string) => join(fixturesDir, name);
 
 describe("recorded fixtures", () => {
-  test("manifest lists five 200 responses with matching byte counts", async () => {
+  test("manifest lists six 200 responses with matching byte counts", async () => {
     const manifest = (await Bun.file(fixturePath("manifest.json")).json()) as Array<{
       file: string;
       url: string;
@@ -14,7 +14,7 @@ describe("recorded fixtures", () => {
       status: number;
       bytes: number;
     }>;
-    expect(manifest).toHaveLength(5);
+    expect(manifest).toHaveLength(6);
     for (const entry of manifest) {
       expect(entry.status).toBe(200);
       expect(entry.url.startsWith("https://")).toBe(true);
