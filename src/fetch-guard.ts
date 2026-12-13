@@ -422,6 +422,25 @@ async function validateHop(
   return url;
 }
 
+export async function assertUrlAllowed(
+  input: string | URL,
+  config?: FetchGuardConfig,
+  resolveHost?: ResolveHostFn,
+): Promise<URL> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  try {
+    return await validateHop(input instanceof URL ? input.href : input, {
+      config,
+      resolveHost,
+      signal: controller.signal,
+      chain: [],
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function cancelBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
