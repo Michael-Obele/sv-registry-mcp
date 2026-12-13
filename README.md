@@ -59,9 +59,9 @@ Then use `search` or `index`.
 Then use `item` or `resolve`.
 Use `screenshot` when looks matter.
 
-For `screenshot`, `base` plus `name` only works for `sv-animations.vercel.app`.
-It derives `/magic/docs/components/{name}` on that host.
-Every other host needs an explicit `url`.
+For `screenshot`, `base` plus `name` only works for hosts listed in `screenshotDerivations`.
+By default that is `sv-animations.vercel.app`, deriving `/magic/docs/components/{name}`.
+Every other host needs an explicit `url`. The top-level navigation URL is vetted hop by hop before Chrome runs; subresources the page then loads are not vetted.
 
 Success returns `{ok: true, value}` as JSON text.
 Failure returns `{ok: false, code, message, evidence?}` as JSON text.
@@ -90,12 +90,13 @@ Example workspace file:
 | --- | --- | --- | --- |
 | `namespaces` | `SHADCN_REGISTRY_NAMESPACES` (JSON object) | `{"@official": "https://www.shadcn-svelte.com"}` | Maps an `@name` prefix to a registry base URL for `resolve`. A set value replaces the whole map. |
 | `packageManager` | `SHADCN_REGISTRY_PACKAGE_MANAGER` | Detected from a lockfile, else `bun` | One of `bun`, `npm`, `pnpm`, `yarn`. It only changes the rendered install command. |
-| `allowedHosts` | `SHADCN_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Loopback `http` is allowed only when the host is listed here. |
+| `allowedHosts` | `SHADCN_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Entries may carry a scheme, a `*.example.com` wildcard, or a `host:port`. Loopback `http` is allowed only when the host is listed here. |
 | `chromePath` | `SHADCN_REGISTRY_CHROME_PATH` | First of `google-chrome`, `google-chrome-stable`, `chromium` on `PATH` | Used only for `screenshot`. |
 | `maxIndexBytes` | `SHADCN_REGISTRY_MAX_INDEX_BYTES` | `5000000` | Caps index response size while streaming. |
 | `maxItemBytes` | `SHADCN_REGISTRY_MAX_ITEM_BYTES` | `10000000` | Caps item response size while streaming. |
 | `maxPageBytes` | `SHADCN_REGISTRY_MAX_PAGE_BYTES` | `2000000` | Caps page response size while streaming. |
 | `bundledExamples` | `SHADCN_REGISTRY_BUNDLED_EXAMPLES` | `true` | Bundled example bases are the official registry and `https://sv-animations.vercel.app`. Set `false` to require caller supplied bases. |
+| `screenshotDerivations` | `SHADCN_REGISTRY_SCREENSHOT_DERIVATIONS` (JSON object) | `{"sv-animations.vercel.app": "/magic/docs/components/{name}"}` | Maps a host to a page path template for `screenshot` `base` plus `name`. A set value replaces the whole map. |
 
 ## Security model
 
@@ -133,10 +134,12 @@ The screenshot waits with virtual time.
 An animated page may freeze on one frame instead of a settled state.
 The result metadata reports `settled` so you can judge the frame.
 
-DNS is checked before connecting.
+DNS is validated then the OS resolver runs again at connect time; a hostile authoritative DNS could rebind (accepted residual risk, TLS still protects content identity).
 A hostile DNS server could rebind between check and connect.
 This check-then-connect gap is a known TOCTOU risk and is accepted here.
 It does not protect against a fully hostile resolver.
+
+Rendered install commands use POSIX single-quoting, so run them in a POSIX shell.
 
 Windows is untested.
 Bun on macOS and Linux is the tested path.

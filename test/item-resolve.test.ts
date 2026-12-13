@@ -17,6 +17,7 @@ let bBase = "";
 let namespaceBase = "";
 let cycleBase = "";
 let brokenBase = "";
+let fallbackBase = "";
 
 let svItemText = "";
 let svItemFixture: { files: Array<{ content: string; target: string }> } | null = null;
@@ -165,6 +166,12 @@ beforeAll(async () => {
   // Namespace server: one mapped dep, one unmapped dep (@nope).
   const nsItems = new Map<string, Record<string, unknown>>([
     [
+      "dupbad",
+      makeItem("dupbad", {
+        registryDependencies: ["@nope/widget", "@nope/widget", "https://192.168.1.1/r/x.json"],
+      }),
+    ],
+    [
       "ns-root",
       makeItem("ns-root", {
         dependencies: ["ns-dep"],
@@ -223,7 +230,34 @@ beforeAll(async () => {
     "extra",
     makeItem("extra", { extraField: 123, anotherExtra: { nested: true } }),
   );
+  brokenItems.set("baddeps", makeItem("baddeps", { dependencies: "motion-sv" }));
+  brokenItems.set("badcontent", {
+    name: "badcontent",
+    title: "Bad Content",
+    type: "registry:component",
+    files: [{ content: 42, target: "x.ts", type: "registry:component" }],
+  });
+  brokenItems.set("badtitle", makeItem("badtitle", { title: 123 }));
+  brokenItems.set("schemabad", makeItem("schemabad", { $schema: "https://example.com/other.json" }));
   brokenBase = makeRServer(brokenItems).base;
+
+  // Index claims r-shape, but the item is only served at the official path.
+  const fallbackServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/r/index.json") {
+        return Response.json([{ name: "fb", title: "FB", type: "registry:component", relativeUrl: "fb.json" }]);
+      }
+      if (pathname === "/registry/fb.json") {
+        return Response.json(makeItem("fb"));
+      }
+      return new Response("missing", { status: 404 });
+    },
+  });
+  servers.push(fallbackServer);
+  fallbackBase = "http://127.0.0.1:" + (fallbackServer.port ?? 0);
 });
 
 afterAll(() => {
@@ -327,6 +361,60 @@ describe("fetchItem", () => {
     );
     expect(item.name).toBe("shared-widget");
     expect(item.sourceUrl).toBe(bBase + "/r/shared-widget.json");
+    expect(item.triedCandidates.length).toBeGreaterThan(0);
+    expect(item.warnings).toEqual([]);
+  });
+
+  test("records shapeAssumed and triedCandidates on success", async () => {
+    clearItemCache();
+    const item = unwrap(await fetchItem(svBase, "animated-background", testConfig()));
+    expect(item.shapeAssumed).toBe("r-index");
+    expect(item.triedCandidates.length).toBeGreaterThan(0);
+    const last = item.triedCandidates[item.triedCandidates.length - 1];
+    expect(last?.url).toBe(svBase + "/r/animated-background.json");
+    expect(last?.status).toBe(200);
+  });
+
+  test("records fallback history when the alternate pattern serves the item", async () => {
+    clearItemCache();
+    const item = unwrap(await fetchItem(fallbackBase, "fb", testConfig()));
+    expect(item.name).toBe("fb");
+    expect(item.shapeAssumed).toBe("official-index");
+    expect(item.triedCandidates.map((c) => c.url)).toEqual([
+      fallbackBase + "/r/fb.json",
+      fallbackBase + "/registry/fb.json",
+    ]);
+    expect(item.triedCandidates[0]?.status).toBe(404);
+    expect(item.triedCandidates[1]?.status).toBe(200);
+  });
+
+  test("wrong-typed dependencies fails invalid-item naming dependencies", async () => {
+    const result = await fetchItem(brokenBase, "baddeps", testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.code).toBe("invalid-item");
+    expect(result.message).toContain("dependencies");
+  });
+
+  test("non-string file content fails invalid-item naming files", async () => {
+    const result = await fetchItem(brokenBase, "badcontent", testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.code).toBe("invalid-item");
+    expect(result.message).toContain("files");
+  });
+
+  test("non-string title fails invalid-item naming title", async () => {
+    const result = await fetchItem(brokenBase, "badtitle", testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.code).toBe("invalid-item");
+    expect(result.message).toContain("title");
+  });
+
+  test("unexpected $schema adds a schema-mismatch warning", async () => {
+    const item = unwrap(await fetchItem(brokenBase, "schemabad", testConfig()));
+    expect(item.warnings).toContain("schema-mismatch:https://example.com/other.json");
   });
 });
 
@@ -417,6 +505,22 @@ describe("resolveItem", () => {
     expect(plan.targetFiles).toContainEqual({ target: "cycle-b.ts", fromItem: "cycle-b" });
   });
 
+  test("records the cycle back-edge with via cycle", async () => {
+    const plan = unwrap(await resolveItem(cycleBase, "cycle-a", testConfig()));
+    expect(plan.resolvedRegistryDependencies).toContainEqual(
+      expect.objectContaining({ dep: "cycle-a", via: "cycle", note: "cycle" }),
+    );
+  });
+
+  test("dedupes unresolved and prefixes blocked reasons with the code", async () => {
+    const plan = unwrap(await resolveItem(namespaceBase, "dupbad", testConfig()));
+    const nope = plan.unresolved.filter((entry) => entry.dep === "@nope/widget");
+    expect(nope).toHaveLength(1);
+    const blocked = plan.unresolved.find((entry) => entry.dep.startsWith("https://192.168.1.1"));
+    expect(blocked).toBeDefined();
+    expect(blocked?.reason.startsWith("blocked-url:")).toBe(true);
+  });
+
   test("records limit as the unresolved reason beyond maxDepth 5", async () => {
     const plan = unwrap(await resolveItem(cycleBase, "chain-0", testConfig()));
     expect(plan.items.map((item) => item.name)).toEqual([
@@ -460,6 +564,12 @@ describe("renderInstallCommand", () => {
     expect(renderInstallCommand("yarn", url)).toBe(
       "yarn dlx shadcn-svelte@latest add " + url,
     );
+  });
+
+  test("throws TypeError for dash-prefixed and non-http URLs", async () => {
+    expect(() => renderInstallCommand("bun", "-rf")).toThrow(TypeError);
+    expect(() => renderInstallCommand("bun", "not a url")).toThrow(TypeError);
+    expect(() => renderInstallCommand("bun", "ftp://example.com/r/x.json")).toThrow(TypeError);
   });
 
   test("single-quotes URLs containing shell-special characters", async () => {

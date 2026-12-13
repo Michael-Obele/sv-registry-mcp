@@ -9,7 +9,7 @@ import type { Result } from "./registry";
 // root failure aborts the plan. The install command is rendered as text
 // and never executed.
 
-export type ResolveVia = "same-registry" | "url" | "namespace";
+export type ResolveVia = "same-registry" | "url" | "namespace" | "cycle";
 
 export interface ResolvedItemRef {
   name: string;
@@ -34,6 +34,7 @@ export interface ResolvedRegistryDependency {
   sourceUrl: string;
   via: ResolveVia;
   namespace?: string;
+  note?: string;
 }
 
 export interface ResolvePlan {
@@ -75,6 +76,9 @@ function shellQuote(value: string): string {
 }
 
 export function renderInstallCommand(packageManager: PackageManager, itemUrl: string): string {
+  if (typeof itemUrl !== "string" || itemUrl.trim().startsWith("-") || !isHttpUrl(itemUrl)) {
+    throw new TypeError(`Invalid item URL for install command: ${String(itemUrl)}`);
+  }
   return `${INSTALL_PREFIX[packageManager]} ${shellQuote(itemUrl)}`;
 }
 
@@ -256,6 +260,7 @@ export async function resolveItem(
   };
   enqueue({ ...rootClassified.entry, depth: 0 });
 
+  const logicalRef = new Map<string, { name: string; sourceUrl: string }>();
   const visitedSourceUrls = new Set<string>();
   const items: ResolvedItemRef[] = [];
   const targetFiles: ResolveTargetFile[] = [];
@@ -318,6 +323,13 @@ export async function resolveItem(
     const item = result.value;
     if (entry.depth === 0) rootItem = item;
     else recordResolved(entry, item);
+    logicalRef.set(entry.logicalKey, { name: item.name, sourceUrl: item.sourceUrl });
+    for (const record of resolvedRegistryDependencies) {
+      if (record.via === "cycle" && record.sourceUrl === "" && record.dep === entry.dep) {
+        record.sourceUrl = item.sourceUrl;
+        record.name = item.name;
+      }
+    }
 
     // Cross-form cycle guard: the same source URL reached a second time
     // (e.g. once as a bare name, once as a full URL) is not re-processed.
@@ -340,7 +352,16 @@ export async function resolveItem(
         unresolved.push({ dep: dep.trim(), reason: classified.reason });
         continue;
       }
-      enqueue({ ...classified.entry, depth: entry.depth + 1 });
+      const enqueued = enqueue({ ...classified.entry, depth: entry.depth + 1 });
+      if (!enqueued) {
+        const ref = logicalRef.get(classified.entry.logicalKey);
+        const cycleRecord: ResolvedRegistryDependency = ref !== undefined
+          ? { dep: classified.entry.dep, name: ref.name, sourceUrl: ref.sourceUrl, via: "cycle", note: "cycle" }
+          : { dep: classified.entry.dep, name: classified.entry.itemName, sourceUrl: "", via: "cycle", note: "cycle" };
+        if (!resolvedRegistryDependencies.some((r) => r.dep === cycleRecord.dep && r.sourceUrl === cycleRecord.sourceUrl && r.via === "cycle")) {
+          resolvedRegistryDependencies.push(cycleRecord);
+        }
+      }
     }
   }
 
@@ -352,6 +373,16 @@ export async function resolveItem(
     };
   }
   const root: ItemDetail = rootItem;
+  const dedupedUnresolved: UnresolvedDependency[] = [];
+  {
+    const seen = new Set<string>();
+    for (const entry of unresolved) {
+      const key = `${entry.dep}\0${entry.reason}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      dedupedUnresolved.push(entry);
+    }
+  }
 
   return {
     ok: true,
@@ -364,7 +395,7 @@ export async function resolveItem(
       packageManager: config.packageManager,
       dependencies: sortedStrings(npmDeps),
       devDependencies: sortedStrings(devDeps),
-      unresolved,
+      unresolved: dedupedUnresolved,
       targetFiles,
       items,
       resolvedRegistryDependencies,

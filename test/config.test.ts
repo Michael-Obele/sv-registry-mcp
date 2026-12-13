@@ -2,7 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUNDLED_EXAMPLES, bundledExampleBases, loadConfig } from "../src/config";
+import {
+  BUNDLED_EXAMPLES,
+  applyScreenshotDerivation,
+  bundledExampleBase,
+  bundledExampleBases,
+  loadConfig,
+  mergePerRequestOverrides,
+  screenshotDerivationTemplate,
+} from "../src/config";
 
 const tempDirs: string[] = [];
 
@@ -32,6 +40,7 @@ describe("loadConfig defaults", () => {
     expect(config.maxItemBytes).toBe(10_000_000);
     expect(config.maxPageBytes).toBe(2_000_000);
     expect(config.bundledExamples).toBe(true);
+    expect(config.screenshotDerivations).toEqual({ "sv-animations.vercel.app": "/magic/docs/components/{name}" });
   });
 
   test("exports the bundled example bases", () => {
@@ -200,5 +209,41 @@ describe("loadConfig validation", () => {
     expect(() =>
       loadConfig({ cwd: tempDir(), env: {}, overrides: { maxItemBytes: -1 } }),
     ).toThrow(/maxItemBytes/);
+  });
+
+  test("screenshotDerivations without {name} throws naming the field", () => {
+    const cwd = tempDir();
+    writeFileSync(join(cwd, "shadcn-registry.config.json"), JSON.stringify({ screenshotDerivations: { "x.example": "/docs/item" } }));
+    expect(() => loadConfig({ cwd, env: {} })).toThrow(/screenshotDerivations/);
+  });
+});
+
+describe("screenshotDerivations and per-request overrides", () => {
+  test("workspace screenshotDerivations replaces the default map", () => {
+    const cwd = tempDir();
+    writeFileSync(
+      join(cwd, "shadcn-registry.config.json"),
+      JSON.stringify({ screenshotDerivations: { "docs.example": "/preview/{name}" } }),
+    );
+    const config = loadConfig({ cwd, env: {} });
+    expect(config.screenshotDerivations).toEqual({ "docs.example": "/preview/{name}" });
+    expect(screenshotDerivationTemplate(config, "DOCS.example")).toBe("/preview/{name}");
+    expect(applyScreenshotDerivation("/preview/{name}", "my item")).toBe("/preview/my%20item");
+  });
+
+  test("bundledExampleBase respects the bundledExamples flag", () => {
+    expect(bundledExampleBase("official", { bundledExamples: true })).toBe("https://www.shadcn-svelte.com");
+    expect(bundledExampleBase("official", { bundledExamples: false })).toBeUndefined();
+    expect(bundledExampleBase("nope", { bundledExamples: true })).toBeUndefined();
+  });
+
+  test("mergePerRequestOverrides merges without mutating the base config", () => {
+    const base = loadConfig({ cwd: tempDir(), env: {} });
+    const merged = mergePerRequestOverrides(base, { packageManager: "npm", namespaces: { "@acme": "https://acme.example" } });
+    expect(merged.packageManager).toBe("npm");
+    expect(merged.namespaces["@acme"]).toBe("https://acme.example");
+    expect(merged.namespaces["@official"]).toBe("https://www.shadcn-svelte.com");
+    expect(base.packageManager).toBe("bun");
+    expect(base.namespaces["@acme"]).toBeUndefined();
   });
 });

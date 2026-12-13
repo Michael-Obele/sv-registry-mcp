@@ -46,6 +46,14 @@ describe("recorded fixtures", () => {
     expect(await file.text()).toContain("<html");
   });
 
+  test("skill file lists all six actions and the DNS TOCTOU sentence", async () => {
+    const skill = await Bun.file(join(import.meta.dir, "..", "skills", "shadcn-registry", "SKILL.md")).text();
+    for (const action of ["discover", "index", "search", "item", "resolve", "screenshot"]) {
+      expect(skill).toContain("`" + action + "`");
+    }
+    expect(skill).toContain("OS resolver runs again at connect time");
+  });
+
   test("Q1 verdict matches probe evidence", async () => {
     const probe = (await Bun.file(fixturePath("q1-probe.json")).json()) as Array<{ qualifies: boolean }>;
     const verdict = (await Bun.file(fixturePath("q1-verdict.txt")).text()).trim();

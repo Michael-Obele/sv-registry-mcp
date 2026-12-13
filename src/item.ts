@@ -1,6 +1,6 @@
 import * as v from "valibot";
 import { loadConfig, type RegistryConfig } from "./config";
-import { FetchGuardError, fetchJson, type FetchGuardConfig } from "./fetch-guard";
+import { FetchGuardError, fetchText, type FetchGuardConfig } from "./fetch-guard";
 import {
   discover,
   fetchIndex,
@@ -30,7 +30,14 @@ export interface ItemFileDetail {
   originalBytes: number;
 }
 
+export interface TriedCandidate { url: string; status: number | null }
+
+export const EXPECTED_REGISTRY_ITEM_SCHEMA = "https://shadcn-svelte.com/schema/registry-item.json";
+
 export interface ItemDetail {
+  shapeAssumed: RegistryShape;
+  triedCandidates: TriedCandidate[];
+  warnings: string[];
   name: string;
   title: string;
   type: string;
@@ -190,10 +197,20 @@ function normalizeOptions(options: FetchItemOptions): NormalizedOptions {
   };
 }
 
+function inferShapeFromUrl(url: string): RegistryShape {
+  try {
+    const pathname = new URL(url).pathname;
+    if (pathname.includes("/registry/")) return "official-index";
+    if (pathname.includes("/r/")) return "r-index";
+  } catch { /* fall through */ }
+  return "item-only";
+}
+
 function normalizeItem(
   raw: unknown,
   sourceUrl: string,
   options: NormalizedOptions,
+  shapeAssumed: RegistryShape = "item-only",
 ): Result<ItemDetail> {
   const failing = new Set<string>();
 
@@ -227,8 +244,7 @@ function normalizeItem(
       if (first !== undefined && (first.key === "name" || first.key === "files")) {
         failing.add(String(first.key));
       }
-      // Wrong-typed optional fields are tolerated loosely below: they are
-      // normalized to absent / empty instead of failing the whole item.
+      // Wrong-typed consumed fields are caught by the explicit checks below.
     }
   }
 
@@ -239,6 +255,22 @@ function normalizeItem(
   if (options.requireFiles && !filesValid) failing.add("files");
   if (filesValid && rawFilesValue.some((entry: unknown) => !isRecord(entry))) {
     failing.add("files");
+  }
+  // Wrong-typed consumed fields fail naming the field (never silently dropped).
+  for (const field of ["dependencies", "devDependencies", "registryDependencies"] as const) {
+    const value = record[field];
+    if (value !== undefined && !(Array.isArray(value) && value.every((e: unknown) => typeof e === "string"))) {
+      failing.add(field);
+    }
+  }
+  if (record.title !== undefined && typeof record.title !== "string") failing.add("title");
+  if (filesValid) {
+    for (const entry of rawFilesValue as unknown[]) {
+      if (isRecord(entry) && entry.content !== undefined && typeof entry.content !== "string") {
+        failing.add("files");
+        break;
+      }
+    }
   }
 
   if (failing.size > 0) {
@@ -296,7 +328,15 @@ function normalizeItem(
     return file;
   });
 
+  const warnings: string[] = [];
+  if (record.$schema !== undefined && record.$schema !== EXPECTED_REGISTRY_ITEM_SCHEMA) {
+    warnings.push(`schema-mismatch:${String(record.$schema)}`);
+  }
+
   const detail: ItemDetail = {
+    shapeAssumed,
+    triedCandidates: [{ url: sourceUrl, status: 200 }],
+    warnings,
     name,
     title,
     type,
@@ -327,17 +367,29 @@ async function fetchAndValidate(
   itemUrl: string,
   config: RegistryConfig,
   options: NormalizedOptions,
+  shapeAssumed: RegistryShape = "item-only",
 ): Promise<Result<ItemDetail>> {
-  let data: unknown;
+  let fetched: Awaited<ReturnType<typeof fetchText>>;
   try {
-    data = await fetchJson<unknown>(itemUrl, {
+    fetched = await fetchText(itemUrl, {
       config: guardConfig(config),
       maxBytes: config.maxItemBytes,
     });
   } catch (error) {
     return errorResult(error, itemUrl);
   }
-  return normalizeItem(data, itemUrl, options);
+  let data: unknown;
+  try {
+    data = JSON.parse(fetched.text) as unknown;
+  } catch (error) {
+    const message = `Invalid JSON from ${fetched.finalUrl}: ${error instanceof Error ? error.message : String(error)}`;
+    return { ok: false, code: "invalid-json", message, evidence: [{ url: itemUrl, status: fetched.status, note: `invalid-json: ${message}` }] };
+  }
+  const result = normalizeItem(data, fetched.finalUrl, options, shapeAssumed);
+  if (result.ok) {
+    result.value.triedCandidates = [{ url: itemUrl, status: fetched.status }];
+  }
+  return result;
 }
 
 export async function fetchItemFromUrl(
@@ -354,7 +406,12 @@ export async function fetchItemFromUrl(
       evidence: [{ url, status: null, note: `blocked-url: Invalid item URL "${url}"` }],
     };
   }
-  return fetchAndValidate(new URL(trimmed).href, config, normalizeOptions(options));
+  const href = new URL(trimmed).href;
+  const result = await fetchAndValidate(href, config, normalizeOptions(options), inferShapeFromUrl(href));
+  if (result.ok && result.value.triedCandidates.length === 0) {
+    result.value.triedCandidates = [{ url: href, status: 200 }];
+  }
+  return result;
 }
 
 function dedupe(urls: string[]): string[] {
@@ -447,12 +504,13 @@ export async function fetchItem(
   void baseUrl;
 
   const cacheKey = shapeCacheKey(base);
+  let effectiveBase = base;
   const primaryFromShape = (shape: RegistryShape): string =>
-    itemUrlFor(base, shape, entryLike);
+    itemUrlFor(effectiveBase, shape, entryLike);
   const alternateFor = (shape: RegistryShape): string =>
     shape === "official-index"
-      ? itemUrlFor(base, "r-index", entryLike)
-      : itemUrlFor(base, "official-index", entryLike);
+      ? itemUrlFor(effectiveBase, "r-index", entryLike)
+      : itemUrlFor(effectiveBase, "official-index", entryLike);
 
   let candidates: string[];
 
@@ -464,11 +522,12 @@ export async function fetchItem(
     const index = await fetchIndex(base, config);
     if (index.ok) {
       shapeCache.set(cacheKey, index.value.shape);
+      effectiveBase = index.value.base;
       const found = index.value.entries.find((entry) => entry.name === entryLike.name);
       const entryForUrl =
         typeof nameOrEntry === "object" && nameOrEntry !== null ? entryLike : (found ?? entryLike);
       candidates = dedupe([
-        itemUrlFor(base, index.value.shape, entryForUrl),
+        itemUrlFor(effectiveBase, index.value.shape, entryForUrl),
         alternateFor(index.value.shape),
       ]);
     } else {
@@ -478,6 +537,7 @@ export async function fetchItem(
         (discovered.value.shape === "r-index" || discovered.value.shape === "official-index")
       ) {
         shapeCache.set(cacheKey, discovered.value.shape);
+        effectiveBase = discovered.value.base;
         candidates = dedupe([
           primaryFromShape(discovered.value.shape),
           alternateFor(discovered.value.shape),
@@ -493,30 +553,35 @@ export async function fetchItem(
         candidates = dedupe([
           ...direct,
           primaryFromShape("item-only"),
-          itemUrlFor(base, "official-index", entryLike),
+          itemUrlFor(effectiveBase, "official-index", entryLike),
         ]);
       } else {
         // No verified index (official shape with no index, item-only, or an
         // unknown base): probe both known item URL patterns, r-shape first.
         candidates = dedupe([
           itemUrlFor(base, "r-index", entryLike),
-          itemUrlFor(base, "official-index", entryLike),
+          itemUrlFor(effectiveBase, "official-index", entryLike),
         ]);
       }
     }
   }
 
   let firstFailure: Result<ItemDetail> | null = null;
+  const triedCandidates: TriedCandidate[] = [];
   for (const candidate of candidates) {
-    const result = await fetchAndValidate(candidate, config, normalized);
+    const assumed = inferShapeFromUrl(candidate);
+    const result = await fetchAndValidate(candidate, config, normalized, assumed);
     if (result.ok) {
-      // Remember which pattern actually served the item for next time.
+      triedCandidates.push({ url: candidate, status: 200 });
+      result.value.triedCandidates = [...triedCandidates];
+      result.value.shapeAssumed = assumed;
       const cacheShape: RegistryShape = candidate.includes("/registry/")
         ? "official-index"
         : "r-index";
       shapeCache.set(cacheKey, cacheShape);
       return result;
     }
+    triedCandidates.push({ url: candidate, status: result.evidence?.[0]?.status ?? null });
     if (firstFailure === null) firstFailure = result;
   }
 

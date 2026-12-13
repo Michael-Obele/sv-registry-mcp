@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type RegistryConfig } from "./config";
 import {
-  assertUrlAllowed,
   FetchGuardError,
+  hostResolverRuleArg,
+  resolveFinalUrl,
   type ResolveHostFn,
 } from "./fetch-guard";
 
@@ -21,14 +22,19 @@ export type ScreenshotErrorCode =
   | "timeout"
   | "screenshot-unavailable";
 
+export interface ScreenshotEvidenceEntry { url: string; status: number | null; note: string }
+
 export type Result<T> =
   | { ok: true; value: T }
-  | { ok: false; code: ScreenshotErrorCode; message: string };
+  | { ok: false; code: ScreenshotErrorCode; message: string; evidence?: ScreenshotEvidenceEntry[]; redirectChain?: string[] };
 
 export interface ScreenshotOutput {
   pngPath: string;
   bytes: number;
   finalUrl: string;
+  redirectChain: string[];
+  hostResolverPinned: boolean;
+  pinNote?: string;
   width: number;
   height: number;
   theme: "dark" | "light";
@@ -101,21 +107,34 @@ export async function screenshot(
   config: Pick<RegistryConfig, "allowedHosts" | "chromePath"> = loadConfig(),
   options: ScreenshotOptions = {},
 ): Promise<ScreenshotResult> {
-  let validated: URL;
+  // Extra Chrome args are allowlisted; everything else is a caller bug.
+  for (const arg of options.extraChromeArgs ?? []) {
+    if (!/^--force-[a-z-]+(=.*)?$/.test(arg) && !/^--enable-features=[A-Za-z,]+$/.test(arg)) {
+      throw new TypeError(`extraChromeArgs entry not allowed: ${arg}`);
+    }
+  }
+
+  // Vet every redirect hop first; Chrome only ever sees the vetted final URL.
+  let resolved: Awaited<ReturnType<typeof resolveFinalUrl>>;
   try {
-    validated = await assertUrlAllowed(
-      url,
-      { allowedHosts: config.allowedHosts },
-      options.resolveHost,
-    );
+    resolved = await resolveFinalUrl(url, { allowedHosts: config.allowedHosts }, { resolveHost: options.resolveHost });
   } catch (error) {
     if (error instanceof FetchGuardError) {
-      const code: ScreenshotErrorCode =
-        error.code === "timeout" ? "timeout" : "blocked-url";
-      return { ok: false, code, message: error.message };
+      const code: ScreenshotErrorCode = error.code === "timeout" ? "timeout" : "blocked-url";
+      const chain = error.redirectChain ?? [];
+      const evidence: ScreenshotEvidenceEntry[] = chain.length > 0
+        ? chain.map((entry) => ({ url: entry, status: null, note: error.message }))
+        : [{ url, status: null, note: error.message }];
+      return { ok: false, code, message: error.message, evidence, redirectChain: [...chain] };
     }
-    return { ok: false, code: "blocked-url", message: errorMessage(error) };
+    return { ok: false, code: "blocked-url", message: errorMessage(error), evidence: [{ url, status: null, note: errorMessage(error) }], redirectChain: [] };
   }
+  const validated = new URL(resolved.finalUrl);
+  const pinArg = hostResolverRuleArg(validated.hostname, resolved.validatedIps);
+  const hostResolverPinned = pinArg !== undefined;
+  const pinNote = hostResolverPinned
+    ? undefined
+    : `DNS pin skipped for ${validated.hostname}: no validated IPv4 address (loopback, IP literal, or IPv6-only host)`;
 
   const chrome = findChrome(config);
   if (chrome === null) {
@@ -180,6 +199,7 @@ export async function screenshot(
       ? ["--force-dark-mode", "--force-prefers-color-scheme=dark"]
       : []),
     ...(options.extraChromeArgs ?? []),
+    ...(pinArg !== undefined ? [pinArg] : []),
     `--screenshot=${pngPath}`,
     "--",
     validated.href,
@@ -306,9 +326,11 @@ export async function screenshot(
     value: {
       pngPath,
       bytes,
-      // Chrome may follow redirects internally; with direct spawn the vetted
-      // URL is the only URL we can honestly report as finalUrl.
+      // Only the vetted final URL was handed to Chrome.
       finalUrl: validated.href,
+      redirectChain: [...resolved.redirectChain],
+      hostResolverPinned,
+      ...(pinNote !== undefined ? { pinNote } : {}),
       width,
       height,
       theme: dark ? "dark" : "light",

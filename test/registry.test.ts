@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
+import { clearItemCache, fetchItem } from "../src/item";
 import {
   discover,
   fetchIndex,
@@ -17,12 +18,16 @@ let officialServer: ReturnType<typeof Bun.serve>;
 let directoryServer: ReturnType<typeof Bun.serve>;
 let itemOnlyServer: ReturnType<typeof Bun.serve>;
 let notFoundServer: ReturnType<typeof Bun.serve>;
+let subServer: ReturnType<typeof Bun.serve>;
+let pageServer: ReturnType<typeof Bun.serve>;
 
 let svBase = "";
 let officialBase = "";
 let directoryBase = "";
 let itemOnlyBase = "";
 let notFoundBase = "";
+let subBase = "";
+let pageBase = "";
 
 let svIndexText = "";
 let svItemText = "";
@@ -138,6 +143,38 @@ beforeAll(async () => {
     },
   });
   notFoundBase = `http://127.0.0.1:${notFoundServer.port ?? 0}`;
+
+  // Subpath registry mounted under /sub.
+  subServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/sub/r/index.json") {
+        return Response.json([{ name: "subitem", title: "Sub Item", type: "registry:component", relativeUrl: "subitem.json" }]);
+      }
+      if (pathname === "/sub/r/subitem.json") {
+        return Response.json({ name: "subitem", title: "Sub Item", type: "registry:component", files: [{ content: "// sub\n", target: "sub.ts", type: "registry:component" }] });
+      }
+      return new Response("missing", { status: 404 });
+    },
+  });
+  subBase = `http://127.0.0.1:${subServer.port ?? 0}`;
+
+  // Page linking many same-origin .json candidates (all 404).
+  pageServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/") {
+        const links = Array.from({ length: 15 }, (_u, i) => `<a href="/c${i}.json">c${i}</a>`).join("");
+        return new Response(`<!doctype html><html><body>${links}</body></html>`, { headers: { "content-type": "text/html" } });
+      }
+      return new Response("missing", { status: 404 });
+    },
+  });
+  pageBase = `http://127.0.0.1:${pageServer.port ?? 0}`;
 });
 
 afterAll(() => {
@@ -146,6 +183,8 @@ afterAll(() => {
   directoryServer.stop(true);
   itemOnlyServer.stop(true);
   notFoundServer.stop(true);
+  subServer.stop(true);
+  pageServer.stop(true);
 });
 
 describe("discover", () => {
@@ -327,9 +366,68 @@ describe("itemUrlFor", () => {
     expect(itemUrlFor(svBase, "r-index", { name: "foo", relativeUrl: "/r/foo.json" })).toBe(`${svBase}/r/foo.json`);
   });
 
-  test("builds official-index URLs from the name, ignoring relativeUrl", () => {
+  test("prefers relativeUrl for official-index, else builds from the name", () => {
     expect(itemUrlFor(officialBase, "official-index", { name: "button", relativeUrl: "ignored.json" })).toBe(
+      `${officialBase}/registry/ignored.json`,
+    );
+    expect(itemUrlFor(officialBase, "official-index", { name: "button" })).toBe(
       `${officialBase}/registry/button.json`,
     );
+  });
+});
+
+describe("subpath registries", () => {
+  test("discover finds the /sub r-index with base path /sub", async () => {
+    const result = unwrap(await discover(`${subBase}/sub`, testConfig()));
+    expect(result.shape).toBe("r-index");
+    expect(result.base).toBe(`${subBase}/sub`);
+    expect(result.indexUrl).toBe(`${subBase}/sub/r/index.json`);
+  });
+
+  test("fetchIndex and fetchItem work under /sub", async () => {
+    clearItemCache();
+    const index = unwrap(await fetchIndex(`${subBase}/sub`, testConfig()));
+    expect(index.base).toBe(`${subBase}/sub`);
+    const item = unwrap(await fetchItem(`${subBase}/sub`, "subitem", testConfig()));
+    expect(item.name).toBe("subitem");
+    expect(item.sourceUrl).toBe(`${subBase}/sub/r/subitem.json`);
+  });
+});
+
+describe("discover probe budget", () => {
+  test("maxProbes truncation adds probe-budget-exhausted evidence", async () => {
+    const result = await discover(pageBase + "/?p=1", testConfig(), { maxProbes: 1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect((result.evidence ?? []).some((e) => e.note === "probe-budget-exhausted")).toBe(true);
+  });
+
+  test("elapsed deadline adds probe-budget-exhausted evidence", async () => {
+    const result = await discover(pageBase + "/?p=2", testConfig(), { deadlineMs: -1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect((result.evidence ?? []).some((e) => e.note === "probe-budget-exhausted")).toBe(true);
+  });
+
+  test("same-origin .json candidates are capped at 10 by default", async () => {
+    const result = await discover(pageBase, testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    const urls = (result.evidence ?? []).map((e) => e.url);
+    expect(urls).toContain(`${pageBase}/c0.json`);
+    expect(urls).not.toContain(`${pageBase}/c14.json`);
+    expect((result.evidence ?? []).some((e) => e.note === "probe-budget-exhausted")).toBe(true);
+  });
+});
+
+describe("discover cache fingerprint", () => {
+  test("a different allowedHosts config does not reuse the cached discovery", async () => {
+    const first = unwrap(await discover(svBase, testConfig()));
+    expect(first.shape).toBe("r-index");
+    const other = loadConfig({ overrides: { allowedHosts: ["other.example"] } });
+    const second = await discover(svBase, other);
+    expect(second.ok).toBe(false);
+    if (second.ok) throw new Error("expected failure for non-allowlisted config");
+    expect(second.code).toBe("not-a-registry");
   });
 });

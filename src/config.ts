@@ -13,6 +13,37 @@ export interface RegistryConfig {
   maxItemBytes: number;
   maxPageBytes: number;
   bundledExamples: boolean;
+  screenshotDerivations: Record<string, string>;
+}
+
+export const DEFAULT_SCREENSHOT_DERIVATIONS: Record<string, string> = {
+  "sv-animations.vercel.app": "/magic/docs/components/{name}",
+};
+
+export function bundledExampleBase(name: string, config: Pick<RegistryConfig, "bundledExamples">): string | undefined {
+  if (!config.bundledExamples) return undefined;
+  return BUNDLED_EXAMPLES.find((entry) => entry.name === name)?.base;
+}
+
+export function mergePerRequestOverrides(
+  config: RegistryConfig,
+  overrides: { packageManager?: PackageManager; namespaces?: Record<string, string> },
+): RegistryConfig {
+  return {
+    ...config,
+    namespaces: { ...config.namespaces, ...(overrides.namespaces ?? {}) },
+    packageManager: overrides.packageManager ?? config.packageManager,
+    allowedHosts: config.allowedHosts !== undefined ? [...config.allowedHosts] : undefined,
+    screenshotDerivations: { ...config.screenshotDerivations },
+  };
+}
+
+export function screenshotDerivationTemplate(config: Pick<RegistryConfig, "screenshotDerivations">, hostname: string): string | undefined {
+  return config.screenshotDerivations[hostname.toLowerCase()];
+}
+
+export function applyScreenshotDerivation(template: string, name: string): string {
+  return template.split("{name}").join(encodeURIComponent(name));
 }
 
 export type Config = RegistryConfig;
@@ -35,6 +66,11 @@ export function bundledExampleBases(
 ): readonly BundledExample[] {
   return config.bundledExamples ? BUNDLED_EXAMPLES : [];
 }
+
+const derivationsSchema = v.record(
+  v.string(),
+  v.pipe(v.string(), v.minLength(1), v.check((value) => value.includes("{name}"), "must contain {name}")),
+);
 
 const DEFAULT_NAMESPACES: Record<string, string> = {
   "@official": "https://www.shadcn-svelte.com",
@@ -67,6 +103,7 @@ const partialConfigSchema = v.object({
   maxItemBytes: v.optional(positiveIntSchema),
   maxPageBytes: v.optional(positiveIntSchema),
   bundledExamples: v.optional(v.boolean()),
+  screenshotDerivations: v.optional(derivationsSchema),
 });
 
 const fullConfigSchema = v.object({
@@ -78,6 +115,7 @@ const fullConfigSchema = v.object({
   maxItemBytes: positiveIntSchema,
   maxPageBytes: positiveIntSchema,
   bundledExamples: v.boolean(),
+  screenshotDerivations: derivationsSchema,
 });
 
 function invalidConfigError(error: unknown, source: string): Error {
@@ -198,6 +236,16 @@ function parseEnvLayer(
     );
   }
 
+  const derivations = get("SHADCN_REGISTRY_SCREENSHOT_DERIVATIONS");
+  if (derivations !== undefined) {
+    try {
+      layer.screenshotDerivations = JSON.parse(derivations) as unknown;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Invalid config: field "screenshotDerivations" (env SHADCN_REGISTRY_SCREENSHOT_DERIVATIONS): expected a JSON object: ${detail}`);
+    }
+  }
+
   const namespaces = get("SHADCN_REGISTRY_NAMESPACES");
   if (namespaces !== undefined) {
     try {
@@ -251,6 +299,7 @@ function applyLayer(target: RegistryConfig, layer: Partial<RegistryConfig>): voi
   if (layer.maxItemBytes !== undefined) target.maxItemBytes = layer.maxItemBytes;
   if (layer.maxPageBytes !== undefined) target.maxPageBytes = layer.maxPageBytes;
   if (layer.bundledExamples !== undefined) target.bundledExamples = layer.bundledExamples;
+  if (layer.screenshotDerivations !== undefined) target.screenshotDerivations = { ...layer.screenshotDerivations };
 }
 
 export function loadConfig(options: LoadConfigOptions = {}): RegistryConfig {
@@ -269,6 +318,7 @@ export function loadConfig(options: LoadConfigOptions = {}): RegistryConfig {
     maxItemBytes: 10_000_000,
     maxPageBytes: 2_000_000,
     bundledExamples: true,
+    screenshotDerivations: { ...DEFAULT_SCREENSHOT_DERIVATIONS },
   };
   applyLayer(merged, fileLayer);
   applyLayer(merged, envLayer);
@@ -280,5 +330,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RegistryConfig {
     namespaces: { ...parsed.namespaces },
     allowedHosts:
       parsed.allowedHosts !== undefined ? [...parsed.allowedHosts] : undefined,
+    screenshotDerivations: { ...parsed.screenshotDerivations },
   };
 }

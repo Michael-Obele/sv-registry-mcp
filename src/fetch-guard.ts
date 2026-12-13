@@ -185,6 +185,9 @@ function isBlockedIp(ip: string): boolean {
   if ((firstByte & 0xfe) === 0xfc) return true;
   if (firstByte === 0xfe && (secondByte & 0xc0) === 0x80) return true;
   if (firstByte === 0xfe && (secondByte & 0xc0) === 0xc0) return true;
+  // 6to4 embeds an IPv4 in bytes 2-5; Teredo in bytes 4-7. Block whole prefixes.
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return true;
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true;
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) {
     return true;
   }
@@ -238,16 +241,22 @@ function parseAllowedEntry(raw: string): AllowedEntry | null {
   if (value.includes("://")) {
     try {
       const url = new URL(value);
-      const host = hostnameOf(url);
+      let host = hostnameOf(url);
+      let wildcard = false;
+      if (host.startsWith("*.")) { wildcard = true; host = host.slice(2); }
+      if (host === "") return null;
       return {
         host,
         port: url.port === "" ? undefined : Number(url.port),
-        wildcard: false,
+        wildcard,
       };
     } catch {
       return null;
     }
   }
+  // Strip any path/query/fragment from bare host[:port] entries.
+  const cut = value.search(/[/?#]/);
+  if (cut !== -1) value = value.slice(0, cut);
   let wildcard = false;
   if (value.startsWith("*.")) {
     wildcard = true;
@@ -346,7 +355,9 @@ async function resolveHostIps(
   return normalizeResolved(result);
 }
 
-async function validateHop(
+interface ValidatedHop { url: URL; ips: string[] }
+
+async function validateHopDetailed(
   raw: string,
   options: {
     config?: FetchGuardConfig;
@@ -354,7 +365,7 @@ async function validateHop(
     signal: AbortSignal;
     chain: string[];
   },
-): Promise<URL> {
+): Promise<ValidatedHop> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -390,7 +401,7 @@ async function validateHop(
   if (allowlistSet && !allowlisted) {
     throw blocked(`Refusing URL for host "${hostname}": host is not in allowedHosts`, options.chain);
   }
-  if (loopbackAllowed) return url;
+  if (loopbackAllowed) return { url, ips: [] };
 
   if (isIpLiteral(hostname)) {
     if (isBlockedIp(hostname)) {
@@ -399,7 +410,7 @@ async function validateHop(
         options.chain,
       );
     }
-    return url;
+    return { url, ips: [hostname] };
   }
 
   const ips = await resolveHostIps(
@@ -419,7 +430,20 @@ async function validateHop(
       );
     }
   }
-  return url;
+  return { url, ips };
+}
+
+async function validateHop(
+  raw: string,
+  options: {
+    config?: FetchGuardConfig;
+    resolveHost?: ResolveHostFn;
+    signal: AbortSignal;
+    chain: string[];
+  },
+): Promise<URL> {
+  const detailed = await validateHopDetailed(raw, options);
+  return detailed.url;
 }
 
 export async function assertUrlAllowed(
@@ -438,6 +462,88 @@ export async function assertUrlAllowed(
     });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export interface ResolveFinalUrlOptions {
+  resolveHost?: ResolveHostFn;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface ResolveFinalUrlResult {
+  finalUrl: string;
+  redirectChain: string[];
+  validatedIps: string[];
+}
+
+// Chrome DNS pin: first validated IPv4 for a non-literal, non-loopback host.
+export function hostResolverRuleArg(hostname: string, ips: string[]): string | undefined {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (host === "" || isIpLiteral(host) || isLoopbackHostname(host)) return undefined;
+  const ip = ips.find((candidate) => parseIpv4(candidate) !== null);
+  if (ip === undefined) return undefined;
+  return `--host-resolver-rules=MAP ${host} ${ip}`;
+}
+
+export async function resolveFinalUrl(
+  input: string | URL,
+  config?: FetchGuardConfig,
+  options: ResolveFinalUrlOptions = {},
+): Promise<ResolveFinalUrlResult> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const chain: string[] = [];
+  let current = input instanceof URL ? input.href : input;
+  let redirects = 0;
+  const doFetch = async (url: URL, method: string): Promise<Response> => {
+    try {
+      return await fetch(url, { method, headers: options.headers, redirect: "manual", signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) throw timeoutError(`after ${timeoutMs}ms resolving ${chain.join(" -> ")}`, chain);
+      throw new FetchGuardError("http-error", `Fetch failed for ${url.href}: ${errorMessage(error)}`, { redirectChain: [...chain] });
+    }
+  };
+  try {
+    for (;;) {
+      const { url, ips } = await validateHopDetailed(current, { config, resolveHost: options.resolveHost, signal: controller.signal, chain });
+      chain.push(url.href);
+      let response = await doFetch(url, "HEAD");
+      if (response.status === 405 || response.status === 501) {
+        await cancelBody(response);
+        response = await doFetch(url, "GET");
+      }
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers.get("location");
+        await cancelBody(response);
+        if (location === null || location === "") {
+          throw new FetchGuardError("http-error", `HTTP ${response.status} redirect without Location for ${url.href}`, { status: response.status, redirectChain: [...chain] });
+        }
+        let next = location;
+        try { next = new URL(location, url).href; } catch { /* validateHop reports it next hop */ }
+        if (redirects >= MAX_REDIRECTS) {
+          throw blocked(`Too many redirects (max ${MAX_REDIRECTS}): ${[...chain, next].join(" -> ")}`, chain);
+        }
+        redirects += 1;
+        current = next;
+        continue;
+      }
+      await cancelBody(response);
+      return { finalUrl: url.href, redirectChain: [...chain], validatedIps: [...ips] };
+    }
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal !== undefined) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 

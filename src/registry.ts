@@ -1,7 +1,6 @@
 import { loadConfig, type RegistryConfig } from "./config";
 import {
   FetchGuardError,
-  fetchJson,
   fetchText,
   type FetchGuardConfig,
   type FetchGuardErrorCode,
@@ -81,6 +80,16 @@ export interface SearchOptions {
   limit?: number;
 }
 
+export interface DiscoverOptions {
+  maxJsonCandidates?: number;
+  maxProbes?: number;
+  deadlineMs?: number;
+}
+
+export const DEFAULT_DISCOVER_MAX_JSON_CANDIDATES = 10;
+export const DEFAULT_DISCOVER_MAX_PROBES = 40;
+export const DEFAULT_DISCOVER_DEADLINE_MS = 90_000;
+
 export interface SearchHit {
   entry: IndexEntry;
   score: number;
@@ -110,46 +119,57 @@ export function clearRegistryCache(): void {
   discoverCache.clear();
 }
 
-function cacheGetIndex(indexUrl: string): IndexResult | undefined {
-  const hit = indexCache.get(indexUrl);
+function configFingerprint(config: RegistryConfig): string {
+  const namespaces = Object.entries(config.namespaces).sort(([a], [b]) => (a < b ? -1 : 1));
+  return JSON.stringify({ allowedHosts: [...(config.allowedHosts ?? [])].sort(), namespaces });
+}
+
+function indexCacheKey(indexUrl: string, config: RegistryConfig): string {
+  return `${indexUrl}\n${configFingerprint(config)}`;
+}
+
+function cacheGetIndex(indexUrl: string, config: RegistryConfig): IndexResult | undefined {
+  const key = indexCacheKey(indexUrl, config);
+  const hit = indexCache.get(key);
   if (hit === undefined) return undefined;
   if (hit.expiresAt <= Date.now()) {
-    indexCache.delete(indexUrl);
+    indexCache.delete(key);
     return undefined;
   }
   return hit.value;
 }
 
-function cachePutIndex(value: IndexResult): void {
-  indexCache.set(value.indexUrl, { expiresAt: Date.now() + CACHE_TTL_MS, value });
+function cachePutIndex(value: IndexResult, config: RegistryConfig): void {
+  indexCache.set(indexCacheKey(value.indexUrl, config), { expiresAt: Date.now() + CACHE_TTL_MS, value });
 }
 
-function discoverCacheKeys(rawUrl: string): string[] {
-  try {
-    const url = new URL(rawUrl);
-    return [url.href, url.origin, `${url.origin}/`];
-  } catch {
-    return [rawUrl];
-  }
+function discoverCacheKey(rawUrl: string, config: RegistryConfig): string {
+  let exact = rawUrl;
+  try { exact = new URL(rawUrl).href; } catch { /* keep raw */ }
+  return `${exact}\n${configFingerprint(config)}`;
 }
 
-function cacheGetDiscover(rawUrl: string): DiscoverResult | undefined {
-  for (const key of discoverCacheKeys(rawUrl)) {
-    const hit = discoverCache.get(key);
-    if (hit === undefined) continue;
-    if (hit.expiresAt <= Date.now()) {
-      discoverCache.delete(key);
-      continue;
-    }
-    return hit.value;
+function cacheGetDiscover(rawUrl: string, config: RegistryConfig): DiscoverResult | undefined {
+  const key = discoverCacheKey(rawUrl, config);
+  const hit = discoverCache.get(key);
+  if (hit === undefined) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    discoverCache.delete(key);
+    return undefined;
   }
-  return undefined;
+  return hit.value;
 }
 
-function cachePutDiscover(rawUrl: string, value: DiscoverResult): void {
-  for (const key of discoverCacheKeys(rawUrl)) {
-    discoverCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, value });
-  }
+function cachePutDiscover(rawUrl: string, value: DiscoverResult, config: RegistryConfig): void {
+  discoverCache.set(discoverCacheKey(rawUrl, config), { expiresAt: Date.now() + CACHE_TTL_MS, value });
+}
+
+interface ProbeBudget {
+  count: number;
+  maxProbes: number;
+  deadlineAt: number;
+  truncated: boolean;
+  maxJsonCandidates: number;
 }
 
 interface ProbeContext {
@@ -157,10 +177,37 @@ interface ProbeContext {
   evidence: EvidenceEntry[];
   tried: Set<string>;
   lastError: { code: RegistryErrorCode; message: string } | null;
+  budget: ProbeBudget;
 }
 
-function newContext(config: RegistryConfig, evidence: EvidenceEntry[] = []): ProbeContext {
-  return { config, evidence, tried: new Set<string>(), lastError: null };
+function newBudget(options: DiscoverOptions = {}): ProbeBudget {
+  return {
+    count: 0,
+    maxProbes: options.maxProbes ?? DEFAULT_DISCOVER_MAX_PROBES,
+    deadlineAt: Date.now() + (options.deadlineMs ?? DEFAULT_DISCOVER_DEADLINE_MS),
+    truncated: false,
+    maxJsonCandidates: options.maxJsonCandidates ?? DEFAULT_DISCOVER_MAX_JSON_CANDIDATES,
+  };
+}
+
+function newContext(config: RegistryConfig, evidence: EvidenceEntry[] = [], budget?: ProbeBudget): ProbeContext {
+  return { config, evidence, tried: new Set<string>(), lastError: null, budget: budget ?? newBudget() };
+}
+
+// Returns true when a probe fetch may proceed; marks truncation otherwise.
+function budgetAllow(ctx: ProbeContext): boolean {
+  if (Date.now() > ctx.budget.deadlineAt || ctx.budget.count >= ctx.budget.maxProbes) {
+    ctx.budget.truncated = true;
+    return false;
+  }
+  ctx.budget.count += 1;
+  return true;
+}
+
+function budgetNote(ctx: ProbeContext, url: string): void {
+  if (!ctx.budget.truncated) return;
+  if (ctx.evidence.some((entry) => entry.note === "probe-budget-exhausted")) return;
+  ctx.evidence.push({ url, status: null, note: "probe-budget-exhausted" });
 }
 
 function guardConfig(config: RegistryConfig): FetchGuardConfig {
@@ -193,13 +240,38 @@ function errorInfo(error: unknown): {
 
 function shapeForIndexPath(pathname: string): IndexShape {
   if (
-    pathname === "/registry/index.json" ||
-    pathname === "/registry.json" ||
-    pathname.startsWith("/registry/")
+    pathname.endsWith("/registry/index.json") ||
+    pathname.endsWith("/registry.json") ||
+    pathname.includes("/registry/")
   ) {
     return "official-index";
   }
   return "r-index";
+}
+
+function baseForIndexUrl(indexUrl: string): string {
+  const url = new URL(indexUrl);
+  const sorted = [...INDEX_CANDIDATE_PATHS].sort((a, b) => b.length - a.length);
+  for (const suffix of sorted) {
+    if (url.pathname.endsWith(suffix)) {
+      return url.origin + url.pathname.slice(0, -suffix.length);
+    }
+  }
+  const dir = url.pathname.slice(0, url.pathname.lastIndexOf("/"));
+  return url.origin + dir;
+}
+
+function prefixPaths(pathname: string): string[] {
+  const segments = pathname.split("/").filter((s) => s !== "");
+  const last = segments[segments.length - 1];
+  if (last !== undefined && last.includes(".")) segments.pop();
+  const prefixes: string[] = [];
+  for (let i = segments.length; i >= 1; i--) {
+    const candidate = "/" + segments.slice(0, i).join("/");
+    if (candidate.endsWith(".json")) continue;
+    prefixes.push(candidate);
+  }
+  return prefixes;
 }
 
 function toStringArray(value: unknown): string[] {
@@ -289,17 +361,17 @@ function indexResultFromHit(hit: ProbeHit): IndexResult {
   };
 }
 
-function makeHit(indexUrl: string, rawEntries: unknown[]): ProbeHit {
+function makeHit(indexUrl: string, rawEntries: unknown[], config: RegistryConfig): ProbeHit {
   const url = new URL(indexUrl);
   const entries = normalizeEntries(rawEntries, indexUrl);
   const hit: ProbeHit = {
-    base: url.origin,
+    base: baseForIndexUrl(indexUrl),
     shape: shapeForIndexPath(url.pathname),
     indexUrl,
     entries,
     fetchedAt: new Date().toISOString(),
   };
-  cachePutIndex(indexResultFromHit(hit));
+  cachePutIndex(indexResultFromHit(hit), config);
   return hit;
 }
 
@@ -312,8 +384,9 @@ async function attemptIndexUrl(ctx: ProbeContext, indexUrl: string): Promise<Pro
     return null;
   }
   let data: unknown;
+  let fetched: Awaited<ReturnType<typeof fetchText>>;
   try {
-    data = await fetchJson<unknown>(indexUrl, {
+    fetched = await fetchText(indexUrl, {
       config: guardConfig(ctx.config),
       maxBytes: ctx.config.maxIndexBytes,
     });
@@ -321,8 +394,25 @@ async function attemptIndexUrl(ctx: ProbeContext, indexUrl: string): Promise<Pro
     const info = errorInfo(error);
     ctx.lastError = { code: info.code, message: info.message };
     ctx.evidence.push({ url: indexUrl, status: info.status, note: `${info.code}: ${info.message}` });
+    if (error instanceof FetchGuardError && error.redirectChain !== undefined) {
+      for (const hop of error.redirectChain) {
+        if (hop !== indexUrl) ctx.evidence.push({ url: hop, status: info.status, note: `redirect hop: ${hop}` });
+      }
+    }
     return null;
   }
+  if (fetched.finalUrl !== indexUrl) {
+    ctx.evidence.push({ url: indexUrl, status: fetched.status, note: `redirected to ${fetched.finalUrl} (chain: ${fetched.redirectChain.join(" -> ")})` });
+  }
+  try {
+    data = JSON.parse(fetched.text) as unknown;
+  } catch (error) {
+    const message = `Invalid JSON from ${fetched.finalUrl}: ${error instanceof Error ? error.message : String(error)}`;
+    ctx.lastError = { code: "invalid-json", message };
+    ctx.evidence.push({ url: indexUrl, status: fetched.status, note: `invalid-json: ${message} (chain: ${fetched.redirectChain.join(" -> ")})` });
+    return null;
+  }
+  const effectiveIndexUrl = fetched.finalUrl;
   const validation = validateIndexArray(data);
   if (!validation.ok) {
     ctx.lastError = {
@@ -336,7 +426,7 @@ async function attemptIndexUrl(ctx: ProbeContext, indexUrl: string): Promise<Pro
     });
     return null;
   }
-  const hit = makeHit(indexUrl, validation.raw);
+  const hit = makeHit(effectiveIndexUrl, validation.raw, ctx.config);
   ctx.evidence.push({
     url: indexUrl,
     status: 200,
@@ -348,11 +438,13 @@ async function attemptIndexUrl(ctx: ProbeContext, indexUrl: string): Promise<Pro
 async function tryIndexUrl(ctx: ProbeContext, indexUrl: string): Promise<ProbeHit | null> {
   if (ctx.tried.has(indexUrl)) return null;
   ctx.tried.add(indexUrl);
+  if (!budgetAllow(ctx)) return null;
   const hit = await attemptIndexUrl(ctx, indexUrl);
   if (hit !== null) return hit;
   // A timed-out probe (often a cold DNS lookup) is retried once; both
   // attempts are recorded in the evidence list.
   if (ctx.lastError?.code === "timeout") {
+    if (!budgetAllow(ctx)) return null;
     return attemptIndexUrl(ctx, indexUrl);
   }
   return null;
@@ -363,11 +455,20 @@ async function probeOrigin(
   config: RegistryConfig,
   evidence: EvidenceEntry[],
   tried: Set<string>,
+  opts: { prefixes?: string[]; budget?: ProbeBudget } = {},
 ): Promise<ProbeHit | null> {
-  const ctx: ProbeContext = { config, evidence, tried, lastError: null };
-  for (const path of INDEX_CANDIDATE_PATHS) {
-    const hit = await tryIndexUrl(ctx, origin + path);
+  const ctx: ProbeContext = { config, evidence, tried, lastError: null, budget: opts.budget ?? newBudget() };
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const push = (u: string) => { if (!seen.has(u)) { seen.add(u); candidates.push(u); } };
+  for (const prefix of opts.prefixes ?? []) {
+    for (const path of INDEX_CANDIDATE_PATHS) push(origin + prefix + path);
+  }
+  for (const path of INDEX_CANDIDATE_PATHS) push(origin + path);
+  for (const candidate of candidates) {
+    const hit = await tryIndexUrl(ctx, candidate);
     if (hit !== null) return hit;
+    if (ctx.budget.truncated) return null;
   }
   return null;
 }
@@ -415,6 +516,7 @@ function registryDiscoverResult(
 export async function discover(
   url: string,
   config: RegistryConfig = loadConfig(),
+  options: DiscoverOptions = {},
 ): Promise<Result<DiscoverResult>> {
   let parsed: URL;
   try {
@@ -429,31 +531,38 @@ export async function discover(
   }
   const urlStr = parsed.href;
 
-  const cached = cacheGetDiscover(urlStr);
+  const cached = cacheGetDiscover(urlStr, config);
   if (cached !== undefined) return { ok: true, value: cached };
 
-  const ctx = newContext(config);
+  const ctx = newContext(config, [], newBudget(options));
   let itemOnly: { itemUrl: string } | null = null;
 
   // Protocol step 1: a direct .json URL may be an index or a single item.
-  if (parsed.pathname.endsWith(".json") && !ctx.tried.has(urlStr)) {
+  if (parsed.pathname.endsWith(".json") && !ctx.tried.has(urlStr) && budgetAllow(ctx)) {
     ctx.tried.add(urlStr);
     try {
-      const data = await fetchJson<unknown>(urlStr, {
+      const fetchedDirect = await fetchText(urlStr, {
         config: guardConfig(config),
         maxBytes: Math.max(config.maxIndexBytes, config.maxItemBytes),
       });
+      if (fetchedDirect.finalUrl !== urlStr) {
+        ctx.evidence.push({ url: urlStr, status: fetchedDirect.status, note: `redirected to ${fetchedDirect.finalUrl} (chain: ${fetchedDirect.redirectChain.join(" -> ")})` });
+      }
+      let data: unknown;
+      try { data = JSON.parse(fetchedDirect.text) as unknown; } catch (parseError) {
+        throw new FetchGuardError("invalid-json", `Invalid JSON from ${fetchedDirect.finalUrl}: ${parseError instanceof Error ? parseError.message : String(parseError)}`, { status: fetchedDirect.status, redirectChain: [...fetchedDirect.redirectChain] });
+      }
       if (Array.isArray(data)) {
         const validation = validateIndexArray(data);
         if (validation.ok) {
-          const hit = makeHit(urlStr, validation.raw);
+          const hit = makeHit(fetchedDirect.finalUrl, validation.raw, config);
           ctx.evidence.push({
             url: urlStr,
             status: 200,
             note: `valid ${hit.shape} index (${hit.entries.length} entries)`,
           });
           const result = registryDiscoverResult(urlStr, hit, ctx.evidence);
-          cachePutDiscover(urlStr, result);
+          cachePutDiscover(urlStr, result, config);
           return { ok: true, value: result };
         }
         ctx.evidence.push({
@@ -487,15 +596,17 @@ export async function discover(
   }
 
   // Protocol steps 2-3: probe the standard index candidates on this origin.
-  const originHit = await probeOrigin(parsed.origin, config, ctx.evidence, ctx.tried);
+  const originHit = await probeOrigin(parsed.origin, config, ctx.evidence, ctx.tried, { prefixes: prefixPaths(parsed.pathname), budget: ctx.budget });
   if (originHit !== null) {
+    budgetNote(ctx, urlStr);
     const result = registryDiscoverResult(urlStr, originHit, ctx.evidence);
-    cachePutDiscover(urlStr, result);
+    cachePutDiscover(urlStr, result, config);
     return { ok: true, value: result };
   }
 
   // Item-only: the input was a verified item and no index exists on its origin.
   if (itemOnly !== null) {
+    budgetNote(ctx, urlStr);
     const result: DiscoverResult = {
       url: urlStr,
       base: parsed.origin,
@@ -506,7 +617,7 @@ export async function discover(
       fetchedAt: new Date().toISOString(),
       sourceUrl: itemOnly.itemUrl,
     };
-    cachePutDiscover(urlStr, result);
+    cachePutDiscover(urlStr, result, config);
     return { ok: true, value: result };
   }
 
@@ -514,7 +625,8 @@ export async function discover(
   if (!parsed.pathname.endsWith(".json")) {
     let pageText: string | null = null;
     let pageFinalUrl = urlStr;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    if (!budgetAllow(ctx)) { /* budget exhausted: skip page scan */ }
+    else for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const page = await fetchText(urlStr, {
           config: guardConfig(config),
@@ -527,8 +639,10 @@ export async function discover(
           status: page.status,
           note:
             page.finalUrl !== urlStr
-              ? `page fetched; redirected to ${page.finalUrl}`
-              : "page fetched",
+              ? `page fetched; redirected to ${page.finalUrl} (chain: ${page.redirectChain.join(" -> ")})`
+              : page.redirectChain.length > 1
+                ? `page fetched (chain: ${page.redirectChain.join(" -> ")})`
+                : "page fetched",
         });
         break;
       } catch (error) {
@@ -547,14 +661,18 @@ export async function discover(
       const hrefs = extractHrefs(pageText, pageFinalUrl);
 
       // Same-origin .json links are index candidates in their own right.
+      let jsonCandidates = 0;
       for (const href of hrefs) {
         const hrefUrl = new URL(href);
         if (hrefUrl.origin !== parsed.origin) continue;
         if (!hrefUrl.pathname.endsWith(".json")) continue;
+        if (jsonCandidates >= ctx.budget.maxJsonCandidates) { ctx.budget.truncated = true; break; }
+        jsonCandidates += 1;
         const hit = await tryIndexUrl(ctx, href);
         if (hit !== null) {
+          budgetNote(ctx, urlStr);
           const result = registryDiscoverResult(urlStr, hit, ctx.evidence);
-          cachePutDiscover(urlStr, result);
+          cachePutDiscover(urlStr, result, config);
           return { ok: true, value: result };
         }
       }
@@ -582,6 +700,7 @@ export async function discover(
             config,
             buckets[index] ?? [],
             ctx.tried,
+            { budget: ctx.budget },
           );
         }
       };
@@ -601,6 +720,7 @@ export async function discover(
         });
       }
       if (candidateBases.length > 0) {
+        budgetNote(ctx, urlStr);
         const result: DiscoverResult = {
           url: urlStr,
           base: parsed.origin,
@@ -610,12 +730,13 @@ export async function discover(
           fetchedAt: new Date().toISOString(),
           sourceUrl: pageFinalUrl,
         };
-        cachePutDiscover(urlStr, result);
+        cachePutDiscover(urlStr, result, config);
         return { ok: true, value: result };
       }
     }
   }
 
+  budgetNote(ctx, urlStr);
   return {
     ok: false,
     code: "not-a-registry",
@@ -650,13 +771,13 @@ export async function fetchIndex(
   }
 
   // Cached discovery for this URL / origin.
-  const cachedDiscover = cacheGetDiscover(urlStr);
+  const cachedDiscover = cacheGetDiscover(urlStr, config);
   if (cachedDiscover !== undefined) {
     if (
       (cachedDiscover.shape === "r-index" || cachedDiscover.shape === "official-index") &&
       cachedDiscover.indexUrl !== undefined
     ) {
-      const cachedIndex = cacheGetIndex(cachedDiscover.indexUrl);
+      const cachedIndex = cacheGetIndex(cachedDiscover.indexUrl, config);
       if (cachedIndex !== undefined) return { ok: true, value: cachedIndex };
       const retryCtx = newContext(config);
       const hit = await tryIndexUrl(retryCtx, cachedDiscover.indexUrl);
@@ -691,7 +812,7 @@ export async function fetchIndex(
   }
 
   // Direct probes on this origin.
-  const hit = await probeOrigin(parsed.origin, config, ctx.evidence, ctx.tried);
+  const hit = await probeOrigin(parsed.origin, config, ctx.evidence, ctx.tried, { prefixes: prefixPaths(parsed.pathname), budget: ctx.budget });
   if (hit !== null) return { ok: true, value: indexResultFromHit(hit) };
 
   // Full discovery fallback (page scan, directory links, custom same-origin index).
@@ -719,7 +840,7 @@ export async function fetchIndex(
     };
   }
   if (value.indexUrl !== undefined) {
-    const cachedIndex = cacheGetIndex(value.indexUrl);
+    const cachedIndex = cacheGetIndex(value.indexUrl, config);
     if (cachedIndex !== undefined) return { ok: true, value: cachedIndex };
     const retryCtx = newContext(config);
     const retryHit = await tryIndexUrl(retryCtx, value.indexUrl);
@@ -791,10 +912,14 @@ export function itemUrlFor(
   entry: Pick<IndexEntry, "name" | "relativeUrl">,
 ): string {
   const cleanBase = base.replace(/\/+$/, "");
-  if (shape === "official-index") {
-    return `${cleanBase}/registry/${entry.name}.json`;
+  const dir = shape === "official-index" ? "/registry/" : "/r/";
+  const relativeUrl = entry.relativeUrl?.trim();
+  if (relativeUrl !== undefined && relativeUrl !== "") {
+    // Prefer the entry's relativeUrl, resolved against the index directory.
+    if (/^https?:\/\//i.test(relativeUrl)) return relativeUrl;
+    const cleaned = relativeUrl.replace(/^\/+/, "");
+    if (cleaned.startsWith("r/") || cleaned.startsWith("registry/")) return `${cleanBase}/${cleaned}`;
+    return `${cleanBase}${dir}${cleaned}`;
   }
-  let relative = entry.relativeUrl !== undefined ? entry.relativeUrl.replace(/^\/+/, "") : `${entry.name}.json`;
-  if (relative.startsWith("r/")) relative = relative.slice(2);
-  return `${cleanBase}/r/${relative}`;
+  return shape === "official-index" ? `${cleanBase}/registry/${entry.name}.json` : `${cleanBase}/r/${entry.name}.json`;
 }
