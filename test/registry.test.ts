@@ -36,6 +36,7 @@ let svItemText = "";
 let officialIndexText = "";
 let officialButtonText = "";
 let svIndexCount = 0;
+let itemOnlyHits = 0;
 let svIndexHits = 0;
 let notFoundHits = 0;
 let officialIndexCount = 0;
@@ -127,6 +128,7 @@ beforeAll(async () => {
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/r/custom.json") {
+        itemOnlyHits += 1;
         return Response.json({
           name: "custom",
           title: "Custom",
@@ -452,6 +454,20 @@ describe("discover cache fingerprint", () => {
     const second = unwrap(await discover(svBase, tiny));
     expect(second.shape).toBe("r-index");
     expect(svIndexHits).toBeGreaterThan(hitsAfterFirst);
+  });
+  test("a tiny maxItemBytes config does not reuse a larger-cap cached direct-.json discovery", async () => {
+    clearRegistryCache();
+    itemOnlyHits = 0;
+    const itemUrl = `${itemOnlyBase}/r/custom.json`;
+    const first = unwrap(await discover(itemUrl, testConfig()));
+    expect(first.shape).toBe("item-only");
+    const hitsAfterFirst = itemOnlyHits;
+    expect(hitsAfterFirst).toBeGreaterThan(0);
+    const tiny = loadConfig({ overrides: { allowedHosts: ["127.0.0.1"], maxItemBytes: 10 } });
+    const second = unwrap(await discover(itemUrl, tiny));
+    expect(second.shape).toBe("item-only");
+    // Fingerprint miss: the tiny-cap config must refetch, not reuse.
+    expect(itemOnlyHits).toBeGreaterThan(hitsAfterFirst);
   });
   test("a different allowedHosts config does not reuse the cached discovery", async () => {
     const first = unwrap(await discover(svBase, testConfig()));

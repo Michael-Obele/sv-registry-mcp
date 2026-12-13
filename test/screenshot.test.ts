@@ -9,10 +9,15 @@ import { findChrome, screenshot } from "../src/screenshot";
 
 let server: ReturnType<typeof Bun.serve>;
 let secretServer: ReturnType<typeof Bun.serve>;
+let wsServer: ReturnType<typeof Bun.serve>;
 let baseUrl = "";
 let secretBase = "";
+let wsBase = "";
 let port = 0;
-const secretCounters = { secret: 0, pic: 0 };
+let wsPort = 0;
+const secretCounters = { secret: 0, pic: 0, swfetch: 0 };
+const wsCounters = { upgrades: 0, messages: 0 };
+const aSwReports: string[] = [];
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
@@ -40,6 +45,26 @@ const PAGE = [
 ].join("");
 
 beforeAll(() => {
+  // Disallowed WebSocket host B: counts upgrades and messages.
+  wsServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, ws) {
+      if (ws.upgrade(request, { data: undefined })) return;
+      return new Response("missing", { status: 404 });
+    },
+    websocket: {
+      open() {
+        wsCounters.upgrades += 1;
+      },
+      message(_ws, _message) {
+        wsCounters.messages += 1;
+      },
+    },
+  });
+  wsPort = wsServer.port ?? 0;
+  wsBase = "http://127.0.0.1:" + String(wsPort);
+
   // Disallowed host B: must never receive a request when A is allowlisted.
   secretServer = Bun.serve({
     hostname: "127.0.0.1",
@@ -53,6 +78,10 @@ beforeAll(() => {
       if (pathname === "/pic") {
         secretCounters.pic += 1;
         return new Response(TINY_PNG, { headers: { "content-type": "image/png" } });
+      }
+      if (pathname === "/swfetch") {
+        secretCounters.swfetch += 1;
+        return new Response("swfetch-ok", { headers: { "content-type": "text/plain" } });
       }
       return new Response("missing", { status: 404 });
     },
@@ -97,6 +126,47 @@ beforeAll(() => {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (pathname === "/ws-page") {
+        return new Response(
+          "<!doctype html><html><body><h1>ws page</h1><script>try{const ws=new WebSocket('ws://127.0.0.1:" + String(wsPort) + "/ws');ws.onopen=()=>{try{ws.send('x');}catch(e){}};}catch(e){}</script></body></html>",
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (pathname === "/sw.js") {
+        const swSource =
+          "self.addEventListener('install',function(e){self.skipWaiting();});" +
+          "self.addEventListener('activate',function(e){e.waitUntil(self.clients.claim());});" +
+          "self.addEventListener('fetch',function(e){" +
+          "var u=new URL(e.request.url);" +
+          "if(u.pathname.indexOf('/swscope/')===0){e.respondWith((async function(){" +
+          "try{var r=await fetch('" + secretBase + "/swfetch');return new Response('swfetch:'+r.status,{headers:{'content-type':'text/plain'}});}" +
+          "catch(err){return new Response('swfetch:error',{headers:{'content-type':'text/plain'}});}" +
+          "})());}});";
+        return new Response(swSource, { headers: { "content-type": "text/javascript; charset=utf-8" } });
+      }
+      if (pathname === "/sw-hit") {
+        aSwReports.push(new URL(request.url).searchParams.get("state") ?? "");
+        return new Response(null, { status: 204 });
+      }
+      if (pathname === "/sw-page") {
+        const swPage =
+          "<!doctype html><html><body><h1>sw page</h1><script>" +
+          "(function(){" +
+          "var reported=false;" +
+          "async function report(state){if(reported)return;reported=true;try{await fetch('/sw-hit?state='+encodeURIComponent(state));}catch(e){}}" +
+          "async function trigger(){var controlled=!!navigator.serviceWorker.controller;try{var r=await fetch('/swscope/probe');var txt=await r.text();await report('controlled='+controlled+' result='+txt);}catch(e){await report('controlled='+controlled+' result=fetch-error');}}" +
+          "if('serviceWorker' in navigator){" +
+          "navigator.serviceWorker.register('/sw.js').then(function(){" +
+          "if(navigator.serviceWorker.controller){trigger();}" +
+          "else{var onChange=function(){if(navigator.serviceWorker.controller){navigator.serviceWorker.removeEventListener('controllerchange',onChange);trigger();}};" +
+          "navigator.serviceWorker.addEventListener('controllerchange',onChange);" +
+          "setTimeout(function(){if(!reported){if(navigator.serviceWorker.controller){trigger();}else{report('controlled=false result=no-controller');}}},4000);}" +
+          "}).catch(function(e){report('controlled=false result=register-error:'+e.message);});" +
+          "}else{report('controlled=false result=no-sw-support');}" +
+          "})();" +
+          "</script></body></html>";
+        return new Response(swPage, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
       if (pathname === "/subresource") {
         return new Response(
           `<!doctype html><html><body><h1>subresource page</h1><img src="${secretBase}/pic" alt="blocked"></body></html>`,
@@ -113,6 +183,7 @@ beforeAll(() => {
 afterAll(() => {
   server.stop(true);
   secretServer.stop(true);
+  wsServer.stop(true);
 });
 
 function loopbackConfig() {
@@ -195,6 +266,8 @@ describe("screenshot with a real Chrome", () => {
       const value = result.value;
       expect(value.width).toBe(800);
       expect(value.height).toBe(600);
+      expect(value.viewportWidth).toBe(800);
+      expect(value.viewportHeight).toBe(600);
       expect(value.theme).toBe("light");
       expect(value.fullPageApplied).toBe(false);
       expect(value.finalUrl).toBe(`${baseUrl}/`);
@@ -204,6 +277,9 @@ describe("screenshot with a real Chrome", () => {
       const bytes = await readFile(value.pngPath);
       expect(bytes.length).toBe(value.bytes);
       expect([bytes[0], bytes[1], bytes[2], bytes[3]]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+      // Reported dimensions are the actual PNG IHDR dimensions.
+      expect(bytes.readUInt32BE(16)).toBe(value.width);
+      expect(bytes.readUInt32BE(20)).toBe(value.height);
     },
     30_000,
   );
@@ -279,29 +355,45 @@ function writeFakeChrome(source: string): string {
 }
 
 describe("screenshot with a fake Chrome", () => {
-  test("argv carries CDP port flags with about:blank last and no screenshot or pin flags", async () => {
+  test("argv tries CDP pipe first, then port=0 fallback, always via the egress proxy", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fake-chrome-cap-"));
-    const capture = join(dir, "argv.json");
+    const capture = join(dir, "argv.jsonl");
     const fake = writeFakeChrome(
       "#!/usr/bin/env bun\n" +
-      `await Bun.write(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));\n`,
+      "const { appendFileSync } = await import('node:fs');\n" +
+      "appendFileSync(" + JSON.stringify(capture) + ", JSON.stringify(process.argv.slice(2)) + '\\n');\n",
     );
-    const config = loadConfig({ overrides: { allowedHosts: [`127.0.0.1:${port}`], chromePath: fake } });
-    const result = await screenshot(`${baseUrl}/`, config, { width: 800, height: 600, waitMs: 100 });
-    // The fake never opens a DevTools port, so launching fails after one retry.
+    const config = loadConfig({ overrides: { allowedHosts: ["127.0.0.1:" + String(port)], chromePath: fake } });
+    const result = await screenshot(baseUrl + "/", config, { width: 800, height: 600, waitMs: 100 });
+    // The fake never answers CDP (pipe or port), so both attempts fail.
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("expected screenshot-unavailable failure");
     expect(result.code).toBe("screenshot-unavailable");
-    const args = JSON.parse(await readFile(capture, "utf8")) as string[];
-    expect(args.some((a) => a.startsWith("--remote-debugging-port="))).toBe(true);
-    expect(args).toContain("--remote-debugging-address=127.0.0.1");
-    expect(args[args.length - 1]).toBe("about:blank");
-    expect(args[0]).toContain("--headless");
-    expect(args.filter((a) => a === "--")).toHaveLength(0);
-    expect(args.some((a) => a.startsWith("--screenshot="))).toBe(false);
-    expect(args.some((a) => a.startsWith("--host-resolver-rules"))).toBe(false);
-    expect(args.some((a) => a.startsWith("--virtual-time-budget"))).toBe(false);
-  }, 15_000);
+    const lines = (await readFile(capture, "utf8")).trim().split("\n").filter((l) => l !== "");
+    const invocations = lines.map((l) => JSON.parse(l) as string[]);
+    expect(invocations.length).toBeGreaterThanOrEqual(1);
+    const first = invocations[0] ?? [];
+    // Pipe is tried first: no TCP debugging endpoint at all.
+    expect(first).toContain("--remote-debugging-pipe");
+    expect(first.some((a) => a.startsWith("--remote-debugging-port="))).toBe(false);
+    // Fallback (when it runs) uses port=0 discovery, never a guessed port.
+    const fallback = invocations.find((args) => args.some((a) => a.startsWith("--remote-debugging-port=")));
+    if (fallback !== undefined) {
+      expect(fallback).toContain("--remote-debugging-port=0");
+      expect(fallback).toContain("--remote-debugging-address=127.0.0.1");
+    }
+    for (const args of invocations) {
+      expect(args.some((a) => /^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/.test(a))).toBe(true);
+      expect(args).toContain("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+      expect(args).toContain("--proxy-bypass-list=<-loopback>");
+      expect(args[args.length - 1]).toBe("about:blank");
+      expect(args[0]).toContain("--headless");
+      expect(args.filter((a) => a === "--")).toHaveLength(0);
+      expect(args.some((a) => a.startsWith("--screenshot="))).toBe(false);
+      expect(args.some((a) => a.startsWith("--host-resolver-rules"))).toBe(false);
+      expect(args.some((a) => a.startsWith("--virtual-time-budget"))).toBe(false);
+    }
+  }, 30_000);
 
   test("sleeping fake Chrome times out", async () => {
     const fake = writeFakeChrome("#!/usr/bin/env bun\nawait Bun.sleep(60000);\n");
@@ -352,6 +444,41 @@ describe("screenshot in-browser interception", () => {
   }, 30_000);
 });
 
+
+describe("screenshot lanes CDP Fetch cannot see (egress proxy)", () => {
+  chromeTest("WebSocket to a disallowed host never reaches it", async () => {
+    wsCounters.upgrades = 0;
+    wsCounters.messages = 0;
+    const result = await screenshot(baseUrl + "/ws-page", loopbackConfig(), { width: 800, height: 600, waitMs: 1500 });
+    expect(wsCounters.upgrades).toBe(0);
+    expect(wsCounters.messages).toBe(0);
+    const attempts = result.ok ? result.value.blockedAttempts : (result.blockedAttempts ?? []);
+    expect(attempts.some((a) => a.url.includes(String(wsPort)))).toBe(true);
+    expect(attempts.some((a) => a.kind === "proxy")).toBe(true);
+  }, 30_000);
+
+  chromeTest("service-worker fetch to a disallowed host never reaches it", async () => {
+    secretCounters.swfetch = 0;
+    aSwReports.length = 0;
+    const result = await screenshot(baseUrl + "/sw-page", loopbackConfig(), { width: 800, height: 600, waitMs: 6000 });
+    // The invariant: B saw zero service-worker fetches.
+    expect(secretCounters.swfetch).toBe(0);
+    if (!result.ok) throw new Error("sw screenshot failed: " + result.code + ": " + result.message);
+    // A-side report notes the SW-active status. If headless Chrome policy
+    // prevented registration in some environment, B==0 above still holds
+    // and the report says so; when the SW did run, its fetch to B must be
+    // among the recorded blocked attempts.
+    const report = aSwReports.join(" | ");
+    if (report.includes("controlled=true")) {
+      expect(report).toContain("swfetch:");
+      const attempts = result.value.blockedAttempts;
+      expect(
+        attempts.some((a) => a.url.includes("/swfetch") || a.url.includes(secretBase)),
+      ).toBe(true);
+    }
+  }, 45_000);
+});
+
 describe("screenshot fullPage smoke", () => {
   chromeTest("fullPage=true reports fullPageApplied with substantive PNG", async () => {
     const result = await screenshot(`${baseUrl}/`, loopbackConfig(), { width: 800, height: 600, fullPage: true, waitMs: 500 });
@@ -359,5 +486,10 @@ describe("screenshot fullPage smoke", () => {
     if (!result.ok) throw new Error(`screenshot failed: ${result.code}: ${result.message}`);
     expect(result.value.fullPageApplied).toBe(true);
     expect(result.value.bytes).toBeGreaterThan(1024);
+    expect(result.value.viewportWidth).toBe(800);
+    expect(result.value.viewportHeight).toBe(600);
+    const pngBytes = await readFile(result.value.pngPath);
+    expect(pngBytes.readUInt32BE(16)).toBe(result.value.width);
+    expect(pngBytes.readUInt32BE(20)).toBe(result.value.height);
   }, 30_000);
 });

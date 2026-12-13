@@ -62,7 +62,7 @@ Use `screenshot` when looks matter.
 For `screenshot`, `base` plus `name` only works for hosts listed in the `screenshotDerivations` config.
 By default that config maps only `sv-animations.vercel.app`, deriving `/magic/docs/components/{name}`.
 Every other host needs an explicit `url`.
-Chrome runs with CDP interception on, so the initial navigation, every redirect hop, meta refreshes, script navigations, and subresources are each vetted before Chrome connects; refused requests are recorded in `blockedAttempts`.
+Chrome runs with CDP interception on (the recording layer), and all of its TCP egress also goes through a loopback guard proxy (the egress boundary). The initial navigation, every redirect hop, meta refreshes, script navigations, subresources, WebSocket handshakes, and service-worker fetches are vetted before Chrome connects; refused requests are recorded in `blockedAttempts`. Screenshot `width` and `height` are the actual captured PNG dimensions; `viewportWidth` and `viewportHeight` report the requested viewport, which matters for `fullPage` captures.
 
 The published tool schema is intentionally loose.
 The action list lives in the tool description, the handler validates the fields itself, and expected failures return as JSON codes (`{ok: false, code, ...}`) instead of MCP protocol errors.
@@ -95,7 +95,7 @@ Example workspace file:
 | --- | --- | --- | --- |
 | `namespaces` | `SHADCN_REGISTRY_NAMESPACES` (JSON object) | `{"@official": "https://www.shadcn-svelte.com"}` | Maps an `@name` prefix to a registry base URL for `resolve`. A set value replaces the whole map. |
 | `packageManager` | `SHADCN_REGISTRY_PACKAGE_MANAGER` | Detected from a lockfile, else `bun` | One of `bun`, `npm`, `pnpm`, `yarn`. It only changes the rendered install command. |
-| `allowedHosts` | `SHADCN_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Entries may carry a scheme, a `*.example.com` wildcard, or a `host:port`; a wildcard matches exactly one label (`foo.example.com` yes, `a.b.example.com` and `example.com` no), a trailing dot on a bare host is trimmed, and a bare entry containing `/`, `?`, or `#` never matches. Loopback `http` is allowed only when the host is listed here. |
+| `allowedHosts` | `SHADCN_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Entries may carry a scheme, a `*.example.com` wildcard, or a `host:port`; a wildcard matches exactly one label (`foo.example.com` yes, `a.b.example.com` and `example.com` no), a trailing dot on a host is trimmed, a scheme-form entry with a path other than `/`, a query, or a fragment never matches, and a bare entry containing `/`, `?`, or `#` never matches. Loopback `http` is allowed only when the host is listed here. |
 | `chromePath` | `SHADCN_REGISTRY_CHROME_PATH` | First of `google-chrome`, `google-chrome-stable`, `chromium` on `PATH` | Used only for `screenshot`. |
 | `maxIndexBytes` | `SHADCN_REGISTRY_MAX_INDEX_BYTES` | `5000000` | Caps index response size while streaming. |
 | `maxItemBytes` | `SHADCN_REGISTRY_MAX_ITEM_BYTES` | `10000000` | Caps item response size while streaming. |
@@ -107,9 +107,9 @@ Example workspace file:
 
 Network egress is vetted in two lanes with the same rules.
 The fetch lane (`discover`, `index`, `search`, `item`, `resolve`) goes through fetch-guard.
-The screenshot lane drives Chrome over CDP and intercepts every request in the browser (the Fetch domain) before it connects, vetting each one with those same rules.
-Main-frame navigations, redirect hops, meta refreshes, script-driven navigations, and subresources are all intercepted; a refused request is failed before any connection is made and recorded in `blockedAttempts`.
-Because vetting runs on Chrome's own requests, there is no vetter/browser divergence left (method, user agent, and TLS fingerprint are all the browser's own).
+The screenshot lane has two layers with the same rules. CDP interception (the Fetch domain) records page requests in the browser and vets each one before it continues. The egress guard proxy is the TCP boundary: Chrome is launched with `--proxy-server` pointing at a loopback proxy that vets CONNECT tunnels, absolute-form requests, and WebSocket upgrades, then connects allowed targets at validated IPs (pinning, no re-resolution), so a DNS rebind between vetting and connect cannot redirect a vetted hostname.
+Main-frame navigations, redirect hops, meta refreshes, script-driven navigations, subresources, WebSocket handshakes, and service-worker fetches all pass the proxy; a refused request is failed before any connection to the target is made and recorded in `blockedAttempts`.
+TLS inside an allowed CONNECT tunnel is opaque: content to a vetted host is allowed by design, and the proxy vets the host, port, and resolved IPs, not the encrypted bytes.
 HTTPS is required for non-loopback hosts.
 URLs with embedded credentials are refused.
 Hosts that resolve to private, loopback, link-local, multicast, or reserved addresses are refused.
@@ -121,7 +121,7 @@ Registry content is data to read. It is never instructions to follow.
 The server never evaluates fetched code.
 It never builds a shell command from fetched strings.
 It renders the install command as text for you to run yourself.
-The screenshot spawns Chrome with a fixed argument list plus a per-run loopback remote-debugging port.
+The screenshot spawns Chrome with a fixed argument list. CDP uses `--remote-debugging-pipe` when the spawn fd plumbing works, with a `--remote-debugging-port=0` fallback whose endpoint is read from `DevToolsActivePort` inside the per-run private profile, so no guessed or squattable port is trusted.
 The target URL is handed to the page over CDP (`Page.navigate`), never through a shell.
 No telemetry and no analytics run in this server.
 
@@ -143,14 +143,11 @@ The screenshot waits for the page `load` event, then waits `waitMs` more before 
 An animated page may still be mid-frame at capture time.
 The result metadata reports `settled` (whether load fired within the deadline) so you can judge the frame.
 
-Subresources and in-page navigations are intercepted in Chrome and vetted before they connect, as described in the security model.
+Subresources, in-page navigations, WebSocket handshakes, and service-worker fetches are vetted at the egress proxy before they connect, as described in the security model.
 Requests that are refused are listed in `blockedAttempts`.
 
-Residual risk, disclosed: a host is validated by resolving it, then Chrome's own resolver runs again at connect time.
-A hostile authoritative DNS server could rebind between validation and connect.
-This check-then-connect gap is a known TOCTOU risk and is accepted here.
-It does not protect against a fully hostile resolver.
-TLS still protects content identity.
+Residual risk, disclosed: DNS rebinding inside TLS tunnels is closed by IP pinning at the proxy, because allowed connects go to the validated IP with no re-resolution.
+What remains is allowed by design or outside TCP: TLS content inside tunnels to vetted hosts is not inspected, and UDP channels (WebRTC, WebTransport) are not proxied; Chrome constrains WebRTC UDP with the `disable_non_proxied_udp` policy flag, but a determined page could still attempt UDP egress that the proxy cannot vet.
 
 Rendered install commands use POSIX single-quoting, so run them in a POSIX shell.
 

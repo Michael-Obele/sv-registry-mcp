@@ -245,6 +245,11 @@ function parseAllowedEntry(raw: string): AllowedEntry | null {
   if (value.includes("://")) {
     try {
       const url = new URL(value);
+      // Scheme-form entries carrying a path, query, hash, or credentials
+      // fail closed: they never match (previously the path was stripped).
+      if (url.pathname !== "/" || url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") {
+        return null;
+      }
       let host = hostnameOf(url);
       let wildcard = false;
       if (host.startsWith("*.")) { wildcard = true; host = host.slice(2); }
@@ -412,7 +417,12 @@ async function validateHopDetailed(
   if (allowlistSet && !allowlisted) {
     throw blocked(`Refusing URL for host "${hostname}": host is not in allowedHosts`, options.chain);
   }
-  if (loopbackAllowed) return { url, ips: [] };
+  if (loopbackAllowed) {
+    // Pinning callers (guard proxy) need a concrete IP even for loopback:
+    // literals pin to themselves; names (localhost) return no IP here and
+    // the caller maps them to 127.0.0.1.
+    return { url, ips: isIpLiteral(hostname) ? [hostname] : [] };
+  }
 
   if (isIpLiteral(hostname)) {
     if (isBlockedIp(hostname)) {
@@ -511,6 +521,46 @@ export async function validateRequestUrl(
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
     return await validateHop(rawUrl, { config, resolveHost, signal: controller.signal, chain: [] });
+  } finally {
+    clearTimeout(timer);
+    if (external !== undefined) external.removeEventListener("abort", onAbort);
+  }
+}
+
+export interface ValidateRequestUrlDetailed {
+  url: URL;
+  ips: string[];
+}
+
+// Detailed variant of validateRequestUrl: also returns the validated IPs
+// (empty only for loopback names and inert data:/blob:/about: URLs), so
+// the guard proxy can pin its TCP connect to a vetted IP with no
+// re-resolution at connect time.
+export async function validateRequestUrlDetailed(
+  rawUrl: string,
+  config?: FetchGuardConfig,
+  resolveHost?: ResolveHostFn,
+  options: ValidateRequestUrlOptions = {},
+): Promise<ValidateRequestUrlDetailed> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw blocked(`Invalid URL "${rawUrl}"`, []);
+  }
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:" || parsed.protocol === "about:") {
+    return { url: parsed, ips: [] };
+  }
+  const controller = new AbortController();
+  const external = options.signal;
+  const onAbort = () => controller.abort();
+  if (external !== undefined) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  try {
+    return await validateHopDetailed(rawUrl, { config, resolveHost, signal: controller.signal, chain: [] });
   } finally {
     clearTimeout(timer);
     if (external !== undefined) external.removeEventListener("abort", onAbort);

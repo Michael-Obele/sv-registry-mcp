@@ -126,6 +126,7 @@ function configFingerprint(config: RegistryConfig): string {
     allowedHosts: [...(config.allowedHosts ?? [])].sort(),
     namespaces,
     maxIndexBytes: config.maxIndexBytes,
+    maxItemBytes: config.maxItemBytes,
     maxPageBytes: config.maxPageBytes,
   });
 }

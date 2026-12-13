@@ -107,6 +107,7 @@ async function capture(label: string, url: string, cfg: ReturnType<typeof loadCo
   try { png = decodePng(buf); } catch (e) { pngError = e instanceof Error ? e.message : String(e); }
   console.log(`${label} url=${url} theme=${result.value.theme} settled=${result.value.settled} finalUrl=${result.value.finalUrl}`);
   console.log(`  bytes=${result.value.bytes} wallMs=${wallMs} rawDistinctBytes=${new Set(buf).size} rawMeanByte=${rawMean.toFixed(2)} blockedAttempts=${result.value.blockedAttempts.length}`);
+  console.log(`  image=${result.value.width}x${result.value.height} viewport=${result.value.viewportWidth}x${result.value.viewportHeight} finalUrl=${result.value.finalUrl}`);
   for (const attempt of result.value.blockedAttempts) console.log(`  blocked: ${attempt.url} (${attempt.resourceType ?? "?"})`);
   if (png) console.log(`  png=${png.width}x${png.height} colorType=${png.colorType} distinctColors=${png.distinctColors} meanLuminance=${png.meanLuminance.toFixed(4)}`);
   else console.log(`  pngDecodeError=${pngError}`);

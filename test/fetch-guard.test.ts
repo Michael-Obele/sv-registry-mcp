@@ -356,7 +356,19 @@ describe("allowedHosts entry forms", () => {
     expect(url.hostname).toBe("foo.example.com");
     const wildcardUrl = await assertUrlAllowed("https://bar.example.com/", { allowedHosts: ["*.example.com."] }, publicResolver);
     expect(wildcardUrl.hostname).toBe("bar.example.com");
-  });  test("unknown entry forms fail closed", async () => {
+  });  test("scheme-form entries with a path, query, or hash fail closed (no match)", async () => {
+    await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["https://example.com/path"] }, publicResolver), "blocked-url");
+    await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["https://example.com/?x=1"] }, publicResolver), "blocked-url");
+    await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["https://example.com/#frag"] }, publicResolver), "blocked-url");
+    await expectGuardError(assertUrlAllowed("https://foo.example.com/", { allowedHosts: ["https://*.example.com/p"] }, publicResolver), "blocked-url");
+  });
+
+  test("scheme-form entries trim a trailing dot", async () => {
+    const url = await assertUrlAllowed("https://example.com/", { allowedHosts: ["https://example.com./"] }, publicResolver);
+    expect(url.hostname).toBe("example.com");
+  });
+
+  test("unknown entry forms fail closed", async () => {
     await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["not a host!!"] }, publicResolver), "blocked-url");
     await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["[::1"] }, publicResolver), "blocked-url");
   });
