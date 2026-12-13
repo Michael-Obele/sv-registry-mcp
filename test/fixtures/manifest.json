@@ -1,0 +1,37 @@
+[
+  {
+    "file": "sv-index.json",
+    "url": "https://sv-animations.vercel.app/r/index.json",
+    "fetchedAt": "2026-12-13T14:03:45.299Z",
+    "status": 200,
+    "bytes": 29033
+  },
+  {
+    "file": "sv-item.json",
+    "url": "https://sv-animations.vercel.app/r/animated-background.json",
+    "fetchedAt": "2026-12-13T14:03:45.461Z",
+    "status": 200,
+    "bytes": 5781
+  },
+  {
+    "file": "official-button.json",
+    "url": "https://www.shadcn-svelte.com/registry/button.json",
+    "fetchedAt": "2026-12-13T14:03:46.138Z",
+    "status": 200,
+    "bytes": 3793
+  },
+  {
+    "file": "registry-item-schema.json",
+    "url": "https://shadcn-svelte.com/schema/registry-item.json",
+    "fetchedAt": "2026-12-13T14:03:46.778Z",
+    "status": 200,
+    "bytes": 16670
+  },
+  {
+    "file": "bhide.html",
+    "url": "https://bhide.dev/",
+    "fetchedAt": "2026-12-13T14:03:47.382Z",
+    "status": 200,
+    "bytes": 151427
+  }
+]

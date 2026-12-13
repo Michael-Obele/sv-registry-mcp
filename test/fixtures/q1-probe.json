@@ -1,0 +1,42 @@
+[
+  {
+    "path": "/registry/index.json",
+    "url": "https://www.shadcn-svelte.com/registry/index.json",
+    "status": 200,
+    "isArray": true,
+    "entryCount": 206,
+    "entriesWithNameAndType": 206,
+    "qualifies": true,
+    "fetchedAt": "2026-12-13T14:03:48.885Z"
+  },
+  {
+    "path": "/r/registry.json",
+    "url": "https://www.shadcn-svelte.com/r/registry.json",
+    "status": 404,
+    "isArray": false,
+    "entryCount": null,
+    "entriesWithNameAndType": 0,
+    "qualifies": false,
+    "fetchedAt": "2026-12-13T14:03:49.338Z"
+  },
+  {
+    "path": "/registry.json",
+    "url": "https://www.shadcn-svelte.com/registry.json",
+    "status": 404,
+    "isArray": false,
+    "entryCount": null,
+    "entriesWithNameAndType": 0,
+    "qualifies": false,
+    "fetchedAt": "2026-12-13T14:03:49.551Z"
+  },
+  {
+    "path": "/r/index.json",
+    "url": "https://www.shadcn-svelte.com/r/index.json",
+    "status": 404,
+    "isArray": false,
+    "entryCount": null,
+    "entriesWithNameAndType": 0,
+    "qualifies": false,
+    "fetchedAt": "2026-12-13T14:03:49.779Z"
+  }
+]
