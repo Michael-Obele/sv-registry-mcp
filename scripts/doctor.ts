@@ -1,4 +1,4 @@
-// Doctor check for shadcn-registry-mcp (M7).
+// Doctor check for sv-registry-mcp (M7).
 // Loads config, runs discover on the bundled examples (or the official
 // registry alone when bundledExamples is off), and checks for a system
 // Chrome. Prints one line per check: PASS or FAIL plus evidence.
@@ -80,7 +80,7 @@ if (chrome !== null) {
   anyFailed = true;
   console.log(
     "FAIL chrome: no Chrome/Chromium found on PATH; set SHADCN_REGISTRY_CHROME_PATH " +
-      "or chromePath in shadcn-registry.config.json (screenshot action only)",
+      "or chromePath in sv-registry.config.json (screenshot action only)",
   );
 }
 

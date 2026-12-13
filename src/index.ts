@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// shadcn-registry-mcp: one tmcp tool (shadcn_registry) multiplexed by
+// sv-registry-mcp: one tmcp tool (shadcn_registry) multiplexed by
 // action over the modules in this package. Stdout is MCP only; every
 // diagnostic goes to stderr.
 import { McpServer, type CallToolResult } from "tmcp";
@@ -23,7 +23,7 @@ import { screenshot, type ScreenshotResult } from "./screenshot";
 import pkg from "../package.json";
 
 const INSTRUCTIONS = [
-  "shadcn-registry-mcp reads shadcn-svelte registry sites (JSON indexes and items) and preview pages, and returns validated data or a screenshot. It exists so an agent can pick a registry block, read its real code and dependencies, and see what it looks like, without cloning sites or guessing URLs.",
+  "sv-registry-mcp reads shadcn-svelte registry sites (JSON indexes and items) and preview pages, and returns validated data or a screenshot. It exists so an agent can pick a registry block, read its real code and dependencies, and see what it looks like, without cloning sites or guessing URLs.",
   "Actions (one tool, shadcn_registry, field action):",
   "- discover (url; or base): use first for an unknown site. Detects the registry shape (r-index, official-index, directory, item-only), reports the base and index URL, item count or candidate bases, and evidence URLs tried. A directory result lists candidate registry bases; pick one, never treat it as a registry.",
   "- index (base or url): use when you need the full entry list of a known registry base (name, title, type, description, dependencies, categories, relativeUrl) before choosing an item.",
@@ -370,7 +370,7 @@ async function handle(input: ToolInput): Promise<CallToolResult<undefined>> {
 
 const server = new McpServer(
   {
-    name: "shadcn-registry-mcp",
+    name: "sv-registry-mcp",
     version: pkg.version,
     description:
       "Extracts code, metadata, install plans and screenshots from shadcn-svelte registry sites. One tool, shadcn_registry, multiplexed by action (discover, index, search, item, resolve, screenshot). Read-only: never installs anything and never executes fetched code.",
@@ -401,8 +401,8 @@ server.tool(
 try {
   const transport = new StdioTransport(server);
   transport.listen();
-  console.error("shadcn-registry-mcp listening on stdio");
+  console.error("sv-registry-mcp listening on stdio");
 } catch (error) {
-  console.error("shadcn-registry-mcp failed to start: " + errorMessage(error));
+  console.error("sv-registry-mcp failed to start: " + errorMessage(error));
   process.exit(1);
 }

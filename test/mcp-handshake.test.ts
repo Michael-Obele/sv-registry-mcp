@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 // Raw JSON-RPC handshake against the real server over stdio.
 // The server subprocess runs with cwd = a temp dir whose
-// shadcn-registry.config.json allowlists 127.0.0.1, so its discover call
+// sv-registry.config.json allowlists 127.0.0.1, so its discover call
 // can reach the local fixture server below. No live network anywhere.
 
 const HANDSHAKE_TIMEOUT_MS = 20_000;
@@ -54,9 +54,9 @@ describe("MCP handshake over stdio", () => {
     });
     const svBase = `http://127.0.0.1:${fixtureServer.port ?? 0}`;
 
-    const tempDir = await mkdtemp(join(tmpdir(), "shadcn-registry-mcp-test-"));
+    const tempDir = await mkdtemp(join(tmpdir(), "sv-registry-mcp-test-"));
     await Bun.write(
-      join(tempDir, "shadcn-registry.config.json"),
+      join(tempDir, "sv-registry.config.json"),
       JSON.stringify({ allowedHosts: ["127.0.0.1"], bundledExamples: false }),
     );
 
@@ -162,7 +162,7 @@ describe("MCP handshake over stdio", () => {
       });
       expect(init.error).toBeUndefined();
       expect(init.result.protocolVersion).toBe("2025-06-18");
-      expect(init.result.serverInfo.name).toBe("shadcn-registry-mcp");
+      expect(init.result.serverInfo.name).toBe("sv-registry-mcp");
       expect(typeof init.result.serverInfo.version).toBe("string");
 
       // Asserted exactly where tmcp puts it: result.instructions.

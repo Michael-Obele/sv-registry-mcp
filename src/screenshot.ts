@@ -528,7 +528,7 @@ export async function screenshot(
   // attach a late cleanupError to it before the caller sees it.
   let pendingResult: Record<string, unknown> | null = null;
   let cleanupDone = false;
-  const profileDir = join(tmpdir(), "shadcn-registry-shots", "profile-" + randomUUID());
+  const profileDir = join(tmpdir(), "sv-registry-shots", "profile-" + randomUUID());
 
   const killAndWait = async (
     target: ReturnType<typeof Bun.spawn> | undefined,
@@ -636,12 +636,12 @@ export async function screenshot(
           "No Chrome/Chromium executable found (looked for config.chromePath, then " +
           CHROME_CANDIDATE_NAMES.join(", ") +
           " on PATH). Set the SHADCN_REGISTRY_CHROME_PATH environment variable " +
-          "(or chromePath in shadcn-registry.config.json / config) to a Chrome or " +
+          "(or chromePath in sv-registry.config.json / config) to a Chrome or " +
           "Chromium binary. This server never downloads a browser.",
       };
     }
 
-    const dir = join(tmpdir(), "shadcn-registry-shots");
+    const dir = join(tmpdir(), "sv-registry-shots");
     try {
       await mkdir(dir, { recursive: true });
       await mkdir(profileDir, { recursive: true });

@@ -1,9 +1,9 @@
 ---
-name: shadcn-registry
+name: sv-registry
 description: Read code, metadata, install plans, and screenshots from any shadcn-svelte registry site via the shadcn_registry MCP tool. Use when picking a registry block or component, checking what it contains or depends on, or seeing what it looks like before installing anything.
 ---
 
-# shadcn-registry
+# sv-registry
 
 One MCP tool, `shadcn_registry`, multiplexed by `action`. It reads public
 registry JSON (and one preview page, for screenshots) and returns validated
@@ -55,7 +55,7 @@ failures are never MCP protocol errors, so read the JSON.
 
 ## Configuration
 
-Config comes from `shadcn-registry.config.json` in the working directory,
+Config comes from `sv-registry.config.json` in the working directory,
 then `SHADCN_REGISTRY_*` environment variables: `allowedHosts` (loopback
 `http` is allowed only when the host is listed there), `chromePath`,
 byte caps, `namespaces`, `packageManager` (which changes the rendered

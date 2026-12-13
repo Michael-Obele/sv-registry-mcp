@@ -1,4 +1,4 @@
-# shadcn-registry-mcp
+# sv-registry-mcp
 
 An MCP server that reads shadcn-svelte registry sites.
 It returns registry code, metadata, install plans, and screenshots.
@@ -10,36 +10,147 @@ It never installs anything.
 It never runs code it fetched.
 Stdout is reserved for MCP messages. Logs go to stderr.
 
-## Install and run
+## Install
 
-You need Bun.
+Requirements:
+
+- Bun (the server runtime).
+- Chrome or Chromium on PATH, only for the screenshot action. The server never downloads a browser.
+
+Clone the repo and install dependencies:
 
 ```sh
+git clone https://github.com/Michael-Obele/sv-registry-mcp.git
+cd sv-registry-mcp
 bun install
-bun run src/index.ts
 ```
 
-The server speaks MCP over stdio.
-Start it from the workspace where your config file lives.
-The server loads `shadcn-registry.config.json` from its working directory.
+Start the server from the workspace where your sv-registry.config.json file lives. The server speaks MCP over stdio, and logs go to stderr. Stdout is reserved for MCP messages.
 
-Example config for a generic MCP client:
+Every snippet below uses /absolute/path/to/sv-registry-mcp/src/index.ts. Replace it with the real path on your machine.
+
+### OpenCode
+
+Add to opencode.json (user config at ~/.config/opencode/opencode.json, or a project opencode.json):
+
+```json
+{
+  "mcp": {
+    "sv-registry": {
+      "type": "local",
+      "command": ["bun", "run", "/absolute/path/to/sv-registry-mcp/src/index.ts"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### Claude Code
+
+```sh
+claude mcp add sv-registry -- bun run /absolute/path/to/sv-registry-mcp/src/index.ts
+```
+
+Add -s user to make it available in every project instead of only the current one.
+
+### Claude Desktop
+
+Add to claude_desktop_config.json (~/Library/Application Support/Claude/ on macOS, %APPDATA%\Claude\ on Windows):
 
 ```json
 {
   "mcpServers": {
-    "shadcn-registry": {
+    "sv-registry": {
       "command": "bun",
-      "args": ["run", "/absolute/path/to/shadcn-registry-mcp/src/index.ts"],
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"]
+    }
+  }
+}
+```
+
+### Cursor
+
+Add to ~/.cursor/mcp.json:
+
+```json
+{
+  "mcpServers": {
+    "sv-registry": {
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"]
+    }
+  }
+}
+```
+
+### VS Code
+
+Add .mcp.json at the workspace root:
+
+```json
+{
+  "mcpServers": {
+    "sv-registry": {
+      "type": "stdio",
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"]
+    }
+  }
+}
+```
+
+Older VS Code setups use .vscode/mcp.json with a top-level servers key instead of mcpServers. The entry fields are the same.
+
+### Windsurf
+
+Add to ~/.codeium/windsurf/mcp_config.json:
+
+```json
+{
+  "mcpServers": {
+    "sv-registry": {
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"]
+    }
+  }
+}
+```
+
+### Zed
+
+Add to your Zed settings.json (~/.config/zed/settings.json):
+
+```json
+{
+  "context_servers": {
+    "sv-registry": {
+      "source": "custom",
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"],
       "env": {}
     }
   }
 }
 ```
 
-Replace the path with the real path on your machine.
-Some clients also accept a `cwd` field. Use it if yours does.
+### Cline
 
+In the Cline extension settings (cline_mcp_settings.json):
+
+```json
+{
+  "mcpServers": {
+    "sv-registry": {
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/sv-registry-mcp/src/index.ts"],
+      "env": {},
+      "disabled": false
+    }
+  }
+}
+```
+
+Some clients also accept a cwd field. Set it to your workspace folder if yours does, so sv-registry.config.json loads from there.
 ## Actions
 
 There is one tool, `shadcn_registry`.
@@ -75,8 +186,10 @@ Codes include `invalid-input`, `blocked-url`, `http-error`, `too-large`, `timeou
 
 ## Configuration
 
+Environment variables use the SV_REGISTRY_ prefix. The pre-rename SHADCN_REGISTRY_ prefix still works.
+
 Bundled defaults come first.
-The workspace file `shadcn-registry.config.json` comes next.
+The workspace file `sv-registry.config.json` comes next.
 Environment variables come last and win over the file.
 
 Example workspace file:
@@ -93,15 +206,15 @@ Example workspace file:
 
 | Field | Environment variable | Default | Notes |
 | --- | --- | --- | --- |
-| `namespaces` | `SHADCN_REGISTRY_NAMESPACES` (JSON object) | `{"@official": "https://www.shadcn-svelte.com"}` | Maps an `@name` prefix to a registry base URL for `resolve`. A set value replaces the whole map. |
-| `packageManager` | `SHADCN_REGISTRY_PACKAGE_MANAGER` | Detected from a lockfile, else `bun` | One of `bun`, `npm`, `pnpm`, `yarn`. It only changes the rendered install command. |
-| `allowedHosts` | `SHADCN_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Entries may carry a scheme, a `*.example.com` wildcard, or a `host:port`; a wildcard matches exactly one label (`foo.example.com` yes, `a.b.example.com` and `example.com` no), a trailing dot on a host is trimmed, a scheme-form entry with a path other than `/`, a query, or a fragment never matches, and a bare entry containing `/`, `?`, or `#` never matches. Loopback `http` is allowed only when the host is listed here. |
-| `chromePath` | `SHADCN_REGISTRY_CHROME_PATH` | First of `google-chrome`, `google-chrome-stable`, `chromium` on `PATH` | Used only for `screenshot`. |
-| `maxIndexBytes` | `SHADCN_REGISTRY_MAX_INDEX_BYTES` | `5000000` | Caps index response size while streaming. |
-| `maxItemBytes` | `SHADCN_REGISTRY_MAX_ITEM_BYTES` | `10000000` | Caps item response size while streaming. |
-| `maxPageBytes` | `SHADCN_REGISTRY_MAX_PAGE_BYTES` | `2000000` | Caps page response size while streaming. |
-| `bundledExamples` | `SHADCN_REGISTRY_BUNDLED_EXAMPLES` | `true` | Bundled example bases are the official registry and `https://sv-animations.vercel.app`. Set `false` to require caller supplied bases. |
-| `screenshotDerivations` | `SHADCN_REGISTRY_SCREENSHOT_DERIVATIONS` (JSON object) | `{"sv-animations.vercel.app": "/magic/docs/components/{name}"}` | Maps a host to a page path template for `screenshot` `base` plus `name`. Keys are normalized to lowercase in `loadConfig`. A set value replaces the whole map. |
+| `namespaces` | `SV_REGISTRY_NAMESPACES` (JSON object) | `{"@official": "https://www.shadcn-svelte.com"}` | Maps an `@name` prefix to a registry base URL for `resolve`. A set value replaces the whole map. |
+| `packageManager` | `SV_REGISTRY_PACKAGE_MANAGER` | Detected from a lockfile, else `bun` | One of `bun`, `npm`, `pnpm`, `yarn`. It only changes the rendered install command. |
+| `allowedHosts` | `SV_REGISTRY_ALLOWED_HOSTS` (comma separated) | Unset | When set, fetch and screenshot refuse other hosts. Entries may carry a scheme, a `*.example.com` wildcard, or a `host:port`; a wildcard matches exactly one label (`foo.example.com` yes, `a.b.example.com` and `example.com` no), a trailing dot on a host is trimmed, a scheme-form entry with a path other than `/`, a query, or a fragment never matches, and a bare entry containing `/`, `?`, or `#` never matches. Loopback `http` is allowed only when the host is listed here. |
+| `chromePath` | `SV_REGISTRY_CHROME_PATH` | First of `google-chrome`, `google-chrome-stable`, `chromium` on `PATH` | Used only for `screenshot`. |
+| `maxIndexBytes` | `SV_REGISTRY_MAX_INDEX_BYTES` | `5000000` | Caps index response size while streaming. |
+| `maxItemBytes` | `SV_REGISTRY_MAX_ITEM_BYTES` | `10000000` | Caps item response size while streaming. |
+| `maxPageBytes` | `SV_REGISTRY_MAX_PAGE_BYTES` | `2000000` | Caps page response size while streaming. |
+| `bundledExamples` | `SV_REGISTRY_BUNDLED_EXAMPLES` | `true` | Bundled example bases are the official registry and `https://sv-animations.vercel.app`. Set `false` to require caller supplied bases. |
+| `screenshotDerivations` | `SV_REGISTRY_SCREENSHOT_DERIVATIONS` (JSON object) | `{"sv-animations.vercel.app": "/magic/docs/components/{name}"}` | Maps a host to a page path template for `screenshot` `base` plus `name`. Keys are normalized to lowercase in `loadConfig`. A set value replaces the whole map. |
 
 ## Security model
 
@@ -130,7 +243,7 @@ No telemetry and no analytics run in this server.
 Screenshots use a system Chrome or Chromium.
 The server never downloads a browser.
 Put `google-chrome`, `google-chrome-stable`, or `chromium` on `PATH`.
-Or set `SHADCN_REGISTRY_CHROME_PATH` to the binary path.
+Or set `SV_REGISTRY_CHROME_PATH` to the binary path.
 If no browser is found, `screenshot` returns `browser-missing` and the other actions still work.
 
 ## Limitations

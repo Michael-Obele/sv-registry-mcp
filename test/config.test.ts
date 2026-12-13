@@ -57,7 +57,7 @@ describe("loadConfig precedence", () => {
   test("environment overrides the workspace file and defaults", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({ packageManager: "npm", maxItemBytes: 111 }),
     );
     const config = loadConfig({
@@ -81,7 +81,7 @@ describe("loadConfig precedence", () => {
   test("workspace file overrides defaults", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({
         namespaces: { "@acme": "https://acme.example" },
         packageManager: "yarn",
@@ -99,7 +99,7 @@ describe("loadConfig precedence", () => {
   test("overrides win over environment and file", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({ packageManager: "npm" }),
     );
     const config = loadConfig({
@@ -169,7 +169,7 @@ describe("loadConfig validation", () => {
   test("invalid workspace packageManager throws naming the field", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({ packageManager: "deno" }),
     );
     expect(() => loadConfig({ cwd, env: {} })).toThrow(/packageManager/);
@@ -177,16 +177,16 @@ describe("loadConfig validation", () => {
 
   test("invalid workspace JSON throws naming the file", () => {
     const cwd = tempDir();
-    writeFileSync(join(cwd, "shadcn-registry.config.json"), "{not json");
+    writeFileSync(join(cwd, "sv-registry.config.json"), "{not json");
     expect(() => loadConfig({ cwd, env: {} })).toThrow(
-      /shadcn-registry\.config\.json/,
+      /sv-registry\.config\.json/,
     );
   });
 
   test("invalid namespace URL throws naming the field", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({ namespaces: { "@bad": "not a url" } }),
     );
     expect(() => loadConfig({ cwd, env: {} })).toThrow(/namespaces/);
@@ -213,7 +213,7 @@ describe("loadConfig validation", () => {
 
   test("screenshotDerivations without {name} throws naming the field", () => {
     const cwd = tempDir();
-    writeFileSync(join(cwd, "shadcn-registry.config.json"), JSON.stringify({ screenshotDerivations: { "x.example": "/docs/item" } }));
+    writeFileSync(join(cwd, "sv-registry.config.json"), JSON.stringify({ screenshotDerivations: { "x.example": "/docs/item" } }));
     expect(() => loadConfig({ cwd, env: {} })).toThrow(/screenshotDerivations/);
   });
 });
@@ -222,7 +222,7 @@ describe("screenshotDerivations and per-request overrides", () => {
   test("workspace screenshotDerivations replaces the default map", () => {
     const cwd = tempDir();
     writeFileSync(
-      join(cwd, "shadcn-registry.config.json"),
+      join(cwd, "sv-registry.config.json"),
       JSON.stringify({ screenshotDerivations: { "docs.example": "/preview/{name}" } }),
     );
     const config = loadConfig({ cwd, env: {} });

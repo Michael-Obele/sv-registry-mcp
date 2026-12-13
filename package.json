@@ -1,5 +1,5 @@
 {
-  "name": "shadcn-registry-mcp",
+  "name": "sv-registry-mcp",
   "version": "0.1.0",
   "description": "MCP server that extracts code, metadata, install plans and screenshots from any shadcn-svelte registry site.",
   "type": "module",

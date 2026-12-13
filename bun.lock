@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "shadcn-registry-mcp",
+      "name": "sv-registry-mcp",
       "dependencies": {
         "@tmcp/adapter-valibot": "^0.1.7",
         "@tmcp/transport-stdio": "^0.5.2",

@@ -47,7 +47,7 @@ describe("recorded fixtures", () => {
   });
 
   test("skill file lists all six actions and the egress proxy sentence", async () => {
-    const skill = await Bun.file(join(import.meta.dir, "..", "skills", "shadcn-registry", "SKILL.md")).text();
+    const skill = await Bun.file(join(import.meta.dir, "..", "skills", "sv-registry", "SKILL.md")).text();
     for (const action of ["discover", "index", "search", "item", "resolve", "screenshot"]) {
       expect(skill).toContain("`" + action + "`");
     }

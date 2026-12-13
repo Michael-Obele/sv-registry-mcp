@@ -191,7 +191,8 @@ function parseEnvLayer(
   env: Record<string, string | undefined>,
 ): Partial<RegistryConfig> {
   const layer: Record<string, unknown> = {};
-  const get = (name: string) => env[name];
+  // SV_REGISTRY_* is canonical; SHADCN_REGISTRY_* still works (pre-rename name).
+  const get = (name: string) => env[name.replace("SHADCN_", "SV_")] ?? env[name];
 
   const packageManager = get("SHADCN_REGISTRY_PACKAGE_MANAGER");
   if (packageManager !== undefined) layer.packageManager = packageManager;
@@ -272,7 +273,7 @@ function parseEnvLayer(
 }
 
 function readWorkspaceConfig(cwd: string): Partial<RegistryConfig> {
-  const path = join(cwd, "shadcn-registry.config.json");
+  const path = join(cwd, "sv-registry.config.json");
   if (!existsSync(path)) return {};
   let text: string;
   try {
@@ -280,7 +281,7 @@ function readWorkspaceConfig(cwd: string): Partial<RegistryConfig> {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Invalid config (shadcn-registry.config.json): could not read workspace config file: ${detail}`,
+      `Invalid config (sv-registry.config.json): could not read workspace config file: ${detail}`,
     );
   }
   let parsed: unknown;
@@ -289,15 +290,15 @@ function readWorkspaceConfig(cwd: string): Partial<RegistryConfig> {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Invalid config (shadcn-registry.config.json): workspace config file is not valid JSON: ${detail}`,
+      `Invalid config (sv-registry.config.json): workspace config file is not valid JSON: ${detail}`,
     );
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(
-      "Invalid config (shadcn-registry.config.json): expected a JSON object",
+      "Invalid config (sv-registry.config.json): expected a JSON object",
     );
   }
-  return parsePartial(parsed, "shadcn-registry.config.json");
+  return parsePartial(parsed, "sv-registry.config.json");
 }
 
 function applyLayer(target: RegistryConfig, layer: Partial<RegistryConfig>): void {
