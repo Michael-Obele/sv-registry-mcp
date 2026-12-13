@@ -1,6 +1,6 @@
 import { loadConfig, type PackageManager, type RegistryConfig } from "./config";
 import { fetchItem, fetchItemFromUrl, type ItemDetail } from "./item";
-import type { Result } from "./registry";
+import { createProbeBudget, type Result } from "./registry";
 
 // Dependency closure + install-plan rendering (protocol sections 2, 4, 5).
 // BFS over registryDependencies: bare names stay on the same registry, full
@@ -126,11 +126,12 @@ interface QueueEntry {
   directUrl?: string;
   namespace?: string;
   depth: number;
+  ancestors: string[];
   logicalKey: string;
 }
 
 type ClassifyResult =
-  | { ok: true; entry: Omit<QueueEntry, "depth"> }
+  | { ok: true; entry: Omit<QueueEntry, "depth" | "ancestors"> }
   | { ok: false; reason: string };
 
 function classifyDep(
@@ -258,7 +259,7 @@ export async function resolveItem(
     queue.push(entry);
     return true;
   };
-  enqueue({ ...rootClassified.entry, depth: 0 });
+  enqueue({ ...rootClassified.entry, depth: 0, ancestors: [] });
 
   const logicalRef = new Map<string, { name: string; sourceUrl: string }>();
   const visitedSourceUrls = new Set<string>();
@@ -269,6 +270,10 @@ export async function resolveItem(
   const npmDeps = new Set<string>();
   const devDeps = new Set<string>();
   let rootItem: ItemDetail | null = null;
+
+  const budget = createProbeBudget();
+  const pendingRevisit: Array<{ logicalKey: string; record: ResolvedRegistryDependency }> = [];
+  const revisitKeys = new Set<string>();
 
   const recordResolved = (entry: QueueEntry, item: ItemDetail): void => {
     const already = resolvedRegistryDependencies.some(
@@ -302,9 +307,10 @@ export async function resolveItem(
 
     const result =
       entry.directUrl !== undefined
-        ? await fetchItemFromUrl(entry.directUrl, config, { includeContent: false })
+        ? await fetchItemFromUrl(entry.directUrl, config, { includeContent: false, _budget: budget })
         : await fetchItem(entry.fetchBase, entry.itemName, config, {
             includeContent: false,
+            _budget: budget,
           });
 
     if (!result.ok) {
@@ -321,15 +327,17 @@ export async function resolveItem(
     }
 
     const item = result.value;
+    // Fill in any revisit record (shared/cycle) that pointed at this item
+    // before it was fetched, keyed by logical identity not dep spelling.
+    for (const pending of pendingRevisit) {
+      if (pending.logicalKey === entry.logicalKey) {
+        pending.record.sourceUrl = item.sourceUrl;
+        pending.record.name = item.name;
+      }
+    }
     if (entry.depth === 0) rootItem = item;
     else recordResolved(entry, item);
     logicalRef.set(entry.logicalKey, { name: item.name, sourceUrl: item.sourceUrl });
-    for (const record of resolvedRegistryDependencies) {
-      if (record.via === "cycle" && record.sourceUrl === "" && record.dep === entry.dep) {
-        record.sourceUrl = item.sourceUrl;
-        record.name = item.name;
-      }
-    }
 
     // Cross-form cycle guard: the same source URL reached a second time
     // (e.g. once as a bare name, once as a full URL) is not re-processed.
@@ -352,14 +360,32 @@ export async function resolveItem(
         unresolved.push({ dep: dep.trim(), reason: classified.reason });
         continue;
       }
-      const enqueued = enqueue({ ...classified.entry, depth: entry.depth + 1 });
+      const enqueued = enqueue({
+        ...classified.entry,
+        depth: entry.depth + 1,
+        ancestors: [...entry.ancestors, entry.logicalKey],
+      });
       if (!enqueued) {
-        const ref = logicalRef.get(classified.entry.logicalKey);
-        const cycleRecord: ResolvedRegistryDependency = ref !== undefined
-          ? { dep: classified.entry.dep, name: ref.name, sourceUrl: ref.sourceUrl, via: "cycle", note: "cycle" }
-          : { dep: classified.entry.dep, name: classified.entry.itemName, sourceUrl: "", via: "cycle", note: "cycle" };
-        if (!resolvedRegistryDependencies.some((r) => r.dep === cycleRecord.dep && r.sourceUrl === cycleRecord.sourceUrl && r.via === "cycle")) {
-          resolvedRegistryDependencies.push(cycleRecord);
+        // Already queued or visited. In the ancestor chain (including the
+        // current item) it is a true cycle; a queued/visited non-ancestor
+        // is shared, recorded once with its original via.
+        const chain = [...entry.ancestors, entry.logicalKey];
+        const isCycle = chain.includes(classified.entry.logicalKey);
+        const via: ResolveVia = isCycle ? "cycle" : classified.entry.via;
+        const note = isCycle ? "cycle" : "shared";
+        const revisitKey = `${classified.entry.logicalKey}|${via}|${note}`;
+        if (!revisitKeys.has(revisitKey)) {
+          revisitKeys.add(revisitKey);
+          const ref = logicalRef.get(classified.entry.logicalKey);
+          const record: ResolvedRegistryDependency = ref !== undefined
+            ? { dep: classified.entry.dep, name: ref.name, sourceUrl: ref.sourceUrl, via, note }
+            : { dep: classified.entry.dep, name: classified.entry.itemName, sourceUrl: "", via, note };
+          if (!resolvedRegistryDependencies.some((r) => r.dep === record.dep && r.sourceUrl === record.sourceUrl && r.via === record.via)) {
+            resolvedRegistryDependencies.push(record);
+            if (ref === undefined) {
+              pendingRevisit.push({ logicalKey: classified.entry.logicalKey, record });
+            }
+          }
         }
       }
     }

@@ -5,7 +5,9 @@ import {
   fetchJson,
   fetchText,
   hostResolverRuleArg,
+  isBlockedIp,
   resolveFinalUrl,
+  validateRequestUrl,
   type FetchGuardErrorCode,
 } from "../src/fetch-guard";
 
@@ -330,7 +332,31 @@ describe("allowedHosts entry forms", () => {
     expect(url.href).toBe("https://example.com:8443/x");
   });
 
-  test("unknown entry forms fail closed", async () => {
+  test("wildcard is single-label: a.b.example.com does not match *.example.com", async () => {
+    await expectGuardError(assertUrlAllowed("https://a.b.example.com/", { allowedHosts: ["*.example.com"] }, publicResolver), "blocked-url");
+  });
+
+  test("bare entries with a path or query fail closed (no match)", async () => {
+    await expectGuardError(
+      fetchText(`${baseUrl}/text`, { maxBytes: 1000, config: { allowedHosts: [`127.0.0.1:${port}/evil`] } }),
+      "blocked-url",
+    );
+    await expectGuardError(
+      fetchText(`${baseUrl}/text`, { maxBytes: 1000, config: { allowedHosts: [`127.0.0.1:${port}?x=1`] } }),
+      "blocked-url",
+    );
+    await expectGuardError(
+      assertUrlAllowed("https://example.com/", { allowedHosts: ["example.com/path"] }, publicResolver),
+      "blocked-url",
+    );
+  });
+
+  test("bare host entries trim a trailing dot", async () => {
+    const url = await assertUrlAllowed("https://foo.example.com/", { allowedHosts: ["foo.example.com."] }, publicResolver);
+    expect(url.hostname).toBe("foo.example.com");
+    const wildcardUrl = await assertUrlAllowed("https://bar.example.com/", { allowedHosts: ["*.example.com."] }, publicResolver);
+    expect(wildcardUrl.hostname).toBe("bar.example.com");
+  });  test("unknown entry forms fail closed", async () => {
     await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["not a host!!"] }, publicResolver), "blocked-url");
     await expectGuardError(assertUrlAllowed("https://example.com/", { allowedHosts: ["[::1"] }, publicResolver), "blocked-url");
   });
@@ -358,5 +384,36 @@ describe("hostResolverRuleArg", () => {
     expect(hostResolverRuleArg("127.0.0.1", ["127.0.0.1"])).toBeUndefined();
     expect(hostResolverRuleArg("[2001:4860:4860::8888]", ["2001:4860:4860::8888"])).toBeUndefined();
     expect(hostResolverRuleArg("example.com", ["2606:4700:4700::1111"])).toBeUndefined();
+  });
+});
+describe("validateRequestUrl", () => {
+  test("allows inert data: URLs", async () => {
+    const url = await validateRequestUrl("data:text/plain,hello", { allowedHosts: ["other.example"] });
+    expect(url.protocol).toBe("data:");
+  });
+
+  test("blocks the metadata IP literal", async () => {
+    await expectGuardError(
+      validateRequestUrl("http://169.254.169.254/latest/", undefined, noDnsResolver),
+      "blocked-url",
+    );
+  });
+
+  test("allows allowlisted loopback http and blocks other loopback ports", async () => {
+    const url = await validateRequestUrl(`${baseUrl}/text`, loopbackConfig());
+    expect(url.href).toBe(`${baseUrl}/text`);
+    await expectGuardError(
+      validateRequestUrl(`${baseUrl}/text`, { allowedHosts: ["127.0.0.1:1"] }),
+      "blocked-url",
+    );
+  });
+});
+
+describe("isBlockedIp", () => {
+  test("blocks 6to4 and Teredo transition ranges and allows public IPs", () => {
+    expect(isBlockedIp("2002:7f00:1::1")).toBe(true);
+    expect(isBlockedIp("2001::7f00:1")).toBe(true);
+    expect(isBlockedIp("93.184.216.34")).toBe(false);
+    expect(isBlockedIp("2606:4700:4700::1111")).toBe(false);
   });
 });

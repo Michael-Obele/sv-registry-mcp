@@ -8,8 +8,16 @@ import { assertUrlAllowed } from "../src/fetch-guard";
 import { findChrome, screenshot } from "../src/screenshot";
 
 let server: ReturnType<typeof Bun.serve>;
+let secretServer: ReturnType<typeof Bun.serve>;
 let baseUrl = "";
+let secretBase = "";
 let port = 0;
+const secretCounters = { secret: 0, pic: 0 };
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+  "base64",
+);
 
 const PAGE = [
   "<!doctype html>",
@@ -32,6 +40,25 @@ const PAGE = [
 ].join("");
 
 beforeAll(() => {
+  // Disallowed host B: must never receive a request when A is allowlisted.
+  secretServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/secret") {
+        secretCounters.secret += 1;
+        return new Response(PAGE, { headers: { "content-type": "text/html" } });
+      }
+      if (pathname === "/pic") {
+        secretCounters.pic += 1;
+        return new Response(TINY_PNG, { headers: { "content-type": "image/png" } });
+      }
+      return new Response("missing", { status: 404 });
+    },
+  });
+  secretBase = `http://127.0.0.1:${secretServer.port ?? 0}`;
+
   server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -51,6 +78,31 @@ beforeAll(() => {
       if (pathname === "/ok") {
         return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
       }
+      if (pathname === "/sneaky") {
+        if (request.method === "HEAD") {
+          return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
+        }
+        return new Response(null, { status: 302, headers: { location: `${secretBase}/secret` } });
+      }
+      if (pathname === "/sneaky-ua") {
+        const ua = request.headers.get("user-agent") ?? "";
+        if (ua.includes("HeadlessChrome")) {
+          return new Response(null, { status: 302, headers: { location: `${secretBase}/secret` } });
+        }
+        return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      if (pathname === "/meta") {
+        return new Response(
+          `<!doctype html><html><head><meta http-equiv="refresh" content="0; url=${secretBase}/secret"></head><body><h1>meta refresh page</h1></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (pathname === "/subresource") {
+        return new Response(
+          `<!doctype html><html><body><h1>subresource page</h1><img src="${secretBase}/pic" alt="blocked"></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
       return new Response("missing", { status: 404 });
     },
   });
@@ -60,6 +112,7 @@ beforeAll(() => {
 
 afterAll(() => {
   server.stop(true);
+  secretServer.stop(true);
 });
 
 function loopbackConfig() {
@@ -146,6 +199,7 @@ describe("screenshot with a real Chrome", () => {
       expect(value.fullPageApplied).toBe(false);
       expect(value.finalUrl).toBe(`${baseUrl}/`);
       expect(value.settled).toBe(true);
+      expect(value.blockedAttempts).toEqual([]);
       expect(value.bytes).toBeGreaterThan(1024);
       const bytes = await readFile(value.pngPath);
       expect(bytes.length).toBe(value.bytes);
@@ -181,22 +235,22 @@ describe("screenshot with a real Chrome", () => {
   );
 });
 
-describe("screenshot redirect vetting", () => {
-  test("redirect to the metadata IP returns blocked-url with evidence", async () => {
-    const result = await screenshot(`${baseUrl}/redir`, loopbackConfig(), { waitMs: 100 });
+describe("screenshot redirect interception", () => {
+  chromeTest("redirect to the metadata IP returns blocked-url with evidence", async () => {
+    const result = await screenshot(`${baseUrl}/redir`, loopbackConfig(), { width: 800, height: 600, waitMs: 100 });
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("expected blocked-url failure");
     expect(result.code).toBe("blocked-url");
-    expect(result.redirectChain).toContain(`${baseUrl}/redir`);
+    expect(result.blockedAttempts?.some((a) => a.url.includes("169.254.169.254"))).toBe(true);
     expect(result.evidence?.length).toBeGreaterThan(0);
-  });
+  }, 30_000);
 
   chromeTest("same-host redirect succeeds and finalUrl ends /ok", async () => {
     const result = await screenshot(`${baseUrl}/redir-ok`, loopbackConfig(), { width: 800, height: 600, waitMs: 500 });
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(`screenshot failed: ${result.code}: ${result.message}`);
     expect(result.value.finalUrl.endsWith("/ok")).toBe(true);
-    expect(result.value.redirectChain[result.value.redirectChain.length - 1]?.endsWith("/ok")).toBe(true);
+    expect(result.value.blockedAttempts).toEqual([]);
   }, 30_000);
 
   test("disallowed extraChromeArgs throws TypeError", async () => {
@@ -225,27 +279,29 @@ function writeFakeChrome(source: string): string {
 }
 
 describe("screenshot with a fake Chrome", () => {
-  test("argv has a single -- then the URL last, and no pin for loopback", async () => {
+  test("argv carries CDP port flags with about:blank last and no screenshot or pin flags", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fake-chrome-cap-"));
     const capture = join(dir, "argv.json");
     const fake = writeFakeChrome(
       "#!/usr/bin/env bun\n" +
-      `await Bun.write(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));\n` +
-      "const shot = process.argv.find((a) => a.startsWith('--screenshot='))?.slice('--screenshot='.length);\n" +
-      "if (shot) { const b = new Uint8Array(2048); b.set([0x89, 0x50, 0x4e, 0x47]); await Bun.write(shot, b); }\n",
+      `await Bun.write(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));\n`,
     );
     const config = loadConfig({ overrides: { allowedHosts: [`127.0.0.1:${port}`], chromePath: fake } });
     const result = await screenshot(`${baseUrl}/`, config, { width: 800, height: 600, waitMs: 100 });
-    expect(result.ok).toBe(true);
-    if (!result.ok) throw new Error(`fake screenshot failed: ${result.code}: ${result.message}`);
-    expect(result.value.bytes).toBe(2048);
-    expect(result.value.hostResolverPinned).toBe(false);
+    // The fake never opens a DevTools port, so launching fails after one retry.
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected screenshot-unavailable failure");
+    expect(result.code).toBe("screenshot-unavailable");
     const args = JSON.parse(await readFile(capture, "utf8")) as string[];
-    expect(args.filter((a) => a === "--")).toHaveLength(1);
-    expect(args[args.length - 1]).toBe(`${baseUrl}/`);
+    expect(args.some((a) => a.startsWith("--remote-debugging-port="))).toBe(true);
+    expect(args).toContain("--remote-debugging-address=127.0.0.1");
+    expect(args[args.length - 1]).toBe("about:blank");
     expect(args[0]).toContain("--headless");
+    expect(args.filter((a) => a === "--")).toHaveLength(0);
+    expect(args.some((a) => a.startsWith("--screenshot="))).toBe(false);
     expect(args.some((a) => a.startsWith("--host-resolver-rules"))).toBe(false);
-  });
+    expect(args.some((a) => a.startsWith("--virtual-time-budget"))).toBe(false);
+  }, 15_000);
 
   test("sleeping fake Chrome times out", async () => {
     const fake = writeFakeChrome("#!/usr/bin/env bun\nawait Bun.sleep(60000);\n");
@@ -255,6 +311,45 @@ describe("screenshot with a fake Chrome", () => {
     if (result.ok) throw new Error("expected timeout failure");
     expect(result.code).toBe("timeout");
   }, 15_000);
+});
+
+describe("screenshot in-browser interception", () => {
+  chromeTest("method-sensitive redirect never reaches the disallowed host", async () => {
+    secretCounters.secret = 0;
+    const result = await screenshot(`${baseUrl}/sneaky`, loopbackConfig(), { width: 800, height: 600, waitMs: 500 });
+    expect(secretCounters.secret).toBe(0);
+    const attempts = result.ok ? result.value.blockedAttempts : (result.blockedAttempts ?? []);
+    expect(attempts.some((a) => a.url === `${secretBase}/secret`)).toBe(true);
+    if (result.ok) expect(result.value.finalUrl.startsWith(baseUrl)).toBe(true);
+  }, 30_000);
+
+  chromeTest("UA-sensitive redirect never reaches the disallowed host", async () => {
+    secretCounters.secret = 0;
+    const result = await screenshot(`${baseUrl}/sneaky-ua`, loopbackConfig(), { width: 800, height: 600, waitMs: 500 });
+    expect(secretCounters.secret).toBe(0);
+    const attempts = result.ok ? result.value.blockedAttempts : (result.blockedAttempts ?? []);
+    expect(attempts.some((a) => a.url === `${secretBase}/secret`)).toBe(true);
+    if (result.ok) expect(result.value.finalUrl.startsWith(baseUrl)).toBe(true);
+  }, 30_000);
+
+  chromeTest("meta refresh to a disallowed host is blocked and finalUrl stays on A", async () => {
+    secretCounters.secret = 0;
+    const result = await screenshot(`${baseUrl}/meta`, loopbackConfig(), { width: 800, height: 600, waitMs: 800 });
+    expect(secretCounters.secret).toBe(0);
+    if (!result.ok) throw new Error(`meta screenshot failed: ${result.code}: ${result.message}`);
+    expect(result.value.finalUrl).toBe(`${baseUrl}/meta`);
+    expect(result.value.blockedAttempts.some((a) => a.url === `${secretBase}/secret`)).toBe(true);
+  }, 30_000);
+
+  chromeTest("subresource to a disallowed host is blocked and the screenshot succeeds", async () => {
+    secretCounters.pic = 0;
+    const result = await screenshot(`${baseUrl}/subresource`, loopbackConfig(), { width: 800, height: 600, waitMs: 500 });
+    expect(secretCounters.pic).toBe(0);
+    if (!result.ok) throw new Error(`subresource screenshot failed: ${result.code}: ${result.message}`);
+    expect(result.value.finalUrl).toBe(`${baseUrl}/subresource`);
+    expect(result.value.blockedAttempts.some((a) => a.url === `${secretBase}/pic`)).toBe(true);
+    expect(result.value.bytes).toBeGreaterThan(1024);
+  }, 30_000);
 });
 
 describe("screenshot fullPage smoke", () => {

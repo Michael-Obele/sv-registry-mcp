@@ -96,7 +96,7 @@ async function capture(label: string, url: string, cfg: ReturnType<typeof loadCo
   const result = await screenshot(url, cfg, { width: 1280, height: 800, waitMs: opts.waitMs ?? 3000, dark: opts.dark ?? false });
   const wallMs = Math.round(performance.now() - t0);
   if (!result.ok) {
-    console.log(`${label} FAILED code=${result.code} wallMs=${wallMs} message=${result.message}`);
+    console.log(`${label} FAILED code=${result.code} wallMs=${wallMs} message=${result.message} blockedAttempts=${result.blockedAttempts?.length ?? 0}`);
     return { label, url, theme: result.ok ? "?" : (opts.dark ? "dark" : "light"), waitMs: opts.waitMs ?? 3000, wallMs, result, fileBytes: 0, rawDistinct: 0, rawMean: 0 };
   }
   const buf = await readFile(result.value.pngPath);
@@ -106,7 +106,8 @@ async function capture(label: string, url: string, cfg: ReturnType<typeof loadCo
   let png: PngStats | undefined; let pngError: string | undefined;
   try { png = decodePng(buf); } catch (e) { pngError = e instanceof Error ? e.message : String(e); }
   console.log(`${label} url=${url} theme=${result.value.theme} settled=${result.value.settled} finalUrl=${result.value.finalUrl}`);
-  console.log(`  bytes=${result.value.bytes} wallMs=${wallMs} rawDistinctBytes=${new Set(buf).size} rawMeanByte=${rawMean.toFixed(2)}`);
+  console.log(`  bytes=${result.value.bytes} wallMs=${wallMs} rawDistinctBytes=${new Set(buf).size} rawMeanByte=${rawMean.toFixed(2)} blockedAttempts=${result.value.blockedAttempts.length}`);
+  for (const attempt of result.value.blockedAttempts) console.log(`  blocked: ${attempt.url} (${attempt.resourceType ?? "?"})`);
   if (png) console.log(`  png=${png.width}x${png.height} colorType=${png.colorType} distinctColors=${png.distinctColors} meanLuminance=${png.meanLuminance.toFixed(4)}`);
   else console.log(`  pngDecodeError=${pngError}`);
   return { label, url, theme: result.value.theme, waitMs: opts.waitMs ?? 3000, wallMs, result, fileBytes: result.value.bytes, rawDistinct: new Set(buf).size, rawMean, png, pngError };

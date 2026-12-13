@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config";
 import { clearItemCache, fetchItem } from "../src/item";
 import {
+  DEFAULT_DISCOVER_MAX_PROBES,
+  clearRegistryCache,
   discover,
   fetchIndex,
   itemUrlFor,
@@ -34,6 +36,8 @@ let svItemText = "";
 let officialIndexText = "";
 let officialButtonText = "";
 let svIndexCount = 0;
+let svIndexHits = 0;
+let notFoundHits = 0;
 let officialIndexCount = 0;
 
 function testConfig() {
@@ -63,6 +67,7 @@ beforeAll(async () => {
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/r/index.json") {
+        svIndexHits += 1;
         return new Response(svIndexText, { headers: { "content-type": "application/json" } });
       }
       if (pathname === "/r/animated-background.json") {
@@ -139,6 +144,7 @@ beforeAll(async () => {
     hostname: "127.0.0.1",
     port: 0,
     fetch() {
+      notFoundHits += 1;
       return new Response("nope", { status: 404 });
     },
   });
@@ -409,6 +415,20 @@ describe("discover probe budget", () => {
     expect((result.evidence ?? []).some((e) => e.note === "probe-budget-exhausted")).toBe(true);
   });
 
+  test("fetchIndex total probe hits on a deep 404 path stay within the shared budget", async () => {
+    clearRegistryCache();
+    notFoundHits = 0;
+    const result = await fetchIndex(`${notFoundBase}/a/b/c/d/e`, testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.code).toBe("not-a-registry");
+    // Counting: every GET to the 404 server counts. fetchIndex probes the
+    // 24 distinct index candidates (5 prefixes x 4 paths + 4 root paths)
+    // once; discover() then reuses the same budget and tried set and adds
+    // only the single page fetch: 25 hits, within the default budget of 40.
+    expect(notFoundHits).toBeLessThanOrEqual(DEFAULT_DISCOVER_MAX_PROBES);
+    expect(notFoundHits).toBe(25);
+  });
   test("same-origin .json candidates are capped at 10 by default", async () => {
     const result = await discover(pageBase, testConfig());
     expect(result.ok).toBe(false);
@@ -421,6 +441,18 @@ describe("discover probe budget", () => {
 });
 
 describe("discover cache fingerprint", () => {
+  test("a tiny maxPageBytes config does not reuse a larger-cap cached discovery", async () => {
+    clearRegistryCache();
+    svIndexHits = 0;
+    const first = unwrap(await discover(svBase, testConfig()));
+    expect(first.shape).toBe("r-index");
+    const hitsAfterFirst = svIndexHits;
+    expect(hitsAfterFirst).toBeGreaterThan(0);
+    const tiny = loadConfig({ overrides: { allowedHosts: ["127.0.0.1"], maxPageBytes: 10 } });
+    const second = unwrap(await discover(svBase, tiny));
+    expect(second.shape).toBe("r-index");
+    expect(svIndexHits).toBeGreaterThan(hitsAfterFirst);
+  });
   test("a different allowedHosts config does not reuse the cached discovery", async () => {
     const first = unwrap(await discover(svBase, testConfig()));
     expect(first.shape).toBe("r-index");

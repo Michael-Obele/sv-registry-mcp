@@ -22,7 +22,7 @@ DNS is validated then the OS resolver runs again at connect time; a hostile auth
 | `search` | `base` or `url`, `query` | `type`, `limit` (default 10, max 50) | Finding items by words inside one registry index. Ranked by name, title, description, categories, and dependencies. |
 | `item` | `base` (or `url`), `name` | `includeContent` (default true), `maxContentBytes` per file (default 200000) | Reading one item's files verbatim, with dependencies and alias tokens present (for example `$UTILS$`, `$lib/`). Set `includeContent: false` for metadata only. |
 | `resolve` | `base` (or `url`), `name` | none | Getting the dependency closure and install plan: npm deps, resolved registry deps with source (same registry, URL, or namespace map), unresolved entries with reasons, target files, and the CLI install command rendered as text. You run that command yourself; the server never does. |
-| `screenshot` | `url`, or `base` + `name` on hosts in `screenshotDerivations` (default `sv-animations.vercel.app`) | `width` (1280), `height` (800), `dark` (false), `fullPage` (false), `waitMs` (3000), `inlineImage` (true; set false to skip the image content) | Seeing what a preview or docs page looks like. `base` + `name` derives `https://sv-animations.vercel.app/magic/docs/components/{name}` for that host only; every other host needs an explicit `url`. Success returns a PNG image plus text metadata including `pngPath`. |
+| `screenshot` | `url`, or `base` + `name` on hosts in `screenshotDerivations` (default `sv-animations.vercel.app`) | `width` (1280), `height` (800), `dark` (false), `fullPage` (false), `waitMs` (3000), `inlineImage` (true; set false to skip the image content) | Seeing what a preview or docs page looks like. `base` + `name` derives `https://sv-animations.vercel.app/magic/docs/components/{name}` for that host only; every other host needs an explicit `url`. Success returns a PNG image plus text metadata including `pngPath`, `finalUrl`, and `blockedAttempts`. Requests the page makes are intercepted in Chrome and vetted before they connect; refused ones are listed in `blockedAttempts`. |
 
 Call `discover` first when you do not know a site's shape, then `search`
 or `index`, then `item` or `resolve`, and `screenshot` when looks matter.
@@ -34,6 +34,7 @@ or `index`, then `item` or `resolve`, and `screenshot` when looks matter.
 
 ## Results and errors
 
+The published tool schema is intentionally loose (the action list is in the tool description); the handler validates the fields itself and returns JSON codes, so read the JSON `code` instead of expecting an MCP protocol error.
 Success and failure both come back as JSON text in the tool result:
 `{ok: true, value}` or `{ok: false, code, message, evidence?}`. Expected
 failures are never MCP protocol errors, so read the JSON.
@@ -57,5 +58,8 @@ failures are never MCP protocol errors, so read the JSON.
 Config comes from `shadcn-registry.config.json` in the working directory,
 then `SHADCN_REGISTRY_*` environment variables: `allowedHosts` (loopback
 `http` is allowed only when the host is listed there), `chromePath`,
-byte caps, `namespaces`, and `packageManager` (which changes the rendered
-install command only). Nothing is installed, downloaded, or executed.
+byte caps, `namespaces`, `packageManager` (which changes the rendered
+install command only), and `screenshotDerivations` (a map of host to page
+path template for screenshot `base` + `name`; keys are normalized to
+lowercase, and the default maps `sv-animations.vercel.app` to
+`/magic/docs/components/{name}`). Nothing is installed, downloaded, or executed.

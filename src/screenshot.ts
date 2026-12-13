@@ -1,45 +1,58 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, stat } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type RegistryConfig } from "./config";
 import {
   FetchGuardError,
-  hostResolverRuleArg,
-  resolveFinalUrl,
+  validateRequestUrl,
   type ResolveHostFn,
 } from "./fetch-guard";
 
 // Screenshot lane (protocol section 4, milestones M5 / spike S1 candidate (a)).
-// Direct headless-Chrome spawn with a fixed argv list: no shell, no driver
-// library, no browser download. The URL is vetted by fetch-guard before spawn
-// and passed after "--" so it can never be read as a Chrome flag (D10/R3).
+// Headless Chrome is driven over CDP (DevTools protocol on a loopback
+// remote-debugging port): Fetch interception pauses every request Chrome
+// makes (main-frame navigations, redirects, meta refreshes, subresources)
+// and each one is vetted with the fetch-guard rules before it is allowed
+// to connect. No pre-vetting fetch happens, so the vetting view and the
+// browser view can never diverge (method/UA-sensitive servers included).
+// The initial URL is also vetted once before launch so a refused URL never
+// starts a browser at all; in-browser interception is the enforcement.
 
 export type ScreenshotErrorCode =
   | "blocked-url"
-  | "browser-missing"
+  | "http-error"
+  | "too-large"
   | "timeout"
+  | "invalid-json"
+  | "browser-missing"
   | "screenshot-unavailable";
 
 export interface ScreenshotEvidenceEntry { url: string; status: number | null; note: string }
 
+export interface BlockedAttempt { url: string; resourceType?: string; reason?: string }
+
 export type Result<T> =
   | { ok: true; value: T }
-  | { ok: false; code: ScreenshotErrorCode; message: string; evidence?: ScreenshotEvidenceEntry[]; redirectChain?: string[] };
+  | {
+      ok: false;
+      code: ScreenshotErrorCode;
+      message: string;
+      evidence?: ScreenshotEvidenceEntry[];
+      blockedAttempts?: BlockedAttempt[];
+    };
 
 export interface ScreenshotOutput {
   pngPath: string;
   bytes: number;
   finalUrl: string;
-  redirectChain: string[];
-  hostResolverPinned: boolean;
-  pinNote?: string;
   width: number;
   height: number;
   theme: "dark" | "light";
   settled: boolean;
   fullPageApplied: boolean;
+  blockedAttempts: BlockedAttempt[];
 }
 
 export type ScreenshotResult = Result<ScreenshotOutput>;
@@ -65,6 +78,8 @@ const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 800;
 const DEFAULT_WAIT_MS = 3000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const CDP_POLL_MS = 10_000;
+const LOAD_WAIT_MS = 20_000;
 // PNG signature: 89 50 4E 47 0D 0A 1A 0A (first four bytes verified).
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47] as const;
 
@@ -102,6 +117,173 @@ function snippet(text: string): string {
   return collapsed === "" ? "" : ` [chrome: ${collapsed.slice(0, 500)}]`;
 }
 
+class ScreenshotTimeout extends Error {
+  constructor(timeoutMs: number, url: string) {
+    super(`Chrome screenshot timed out after ${timeoutMs}ms for ${url}`);
+    this.name = "ScreenshotTimeout";
+  }
+}
+
+type CdpHandler = (params: Record<string, unknown>) => void;
+
+class CdpClient {
+  private readonly ws: WebSocket;
+  private nextId = 1;
+  private readonly pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+  >();
+  private readonly handlers = new Map<string, CdpHandler[]>();
+
+  constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener("message", (event) => {
+      let message: Record<string, unknown>;
+      try {
+        message = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const id = message.id;
+      if (typeof id === "number") {
+        const pending = this.pending.get(id);
+        if (pending !== undefined) {
+          this.pending.delete(id);
+          if (message.error !== undefined) {
+            pending.reject(new Error(`CDP error: ${JSON.stringify(message.error)}`));
+          } else {
+            pending.resolve(message.result);
+          }
+        }
+        return;
+      }
+      const method = message.method;
+      if (typeof method === "string") {
+        const params = (message.params ?? {}) as Record<string, unknown>;
+        for (const handler of this.handlers.get(method) ?? []) {
+          try {
+            handler(params);
+          } catch {
+            // event handlers must never break the message loop
+          }
+        }
+      }
+    });
+    const failAll = () => {
+      for (const pending of this.pending.values()) {
+        pending.reject(new Error("CDP WebSocket closed"));
+      }
+      this.pending.clear();
+    };
+    ws.addEventListener("close", failAll);
+    ws.addEventListener("error", failAll);
+  }
+
+  on(method: string, handler: CdpHandler): void {
+    const existing = this.handlers.get(method);
+    if (existing !== undefined) existing.push(handler);
+    else this.handlers.set(method, [handler]);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    const id = this.nextId;
+    this.nextId += 1;
+    return new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  close(): void {
+    try {
+      this.ws.close();
+    } catch {
+      // already closed
+    }
+  }
+}
+
+async function connectCdp(wsUrl: string): Promise<CdpClient> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+    };
+    const onOpen = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error(`could not connect to Chrome DevTools at ${wsUrl}`));
+    };
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("error", onError);
+  });
+  return new CdpClient(ws);
+}
+
+async function freePort(): Promise<number> {
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open() {},
+      data() {},
+      close() {},
+      error() {},
+    },
+  });
+  const port = server.port;
+  server.stop();
+  return port;
+}
+
+async function pollForTarget(
+  port: number,
+  isExited: () => boolean,
+  deadlineAbs: number,
+): Promise<string | null> {
+  while (Date.now() < deadlineAbs) {
+    if (isExited()) return null;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const data: unknown = await response.json().catch(() => null);
+          if (Array.isArray(data)) {
+            for (const entry of data as Array<Record<string, unknown>>) {
+              if (entry.type === "page" && typeof entry.webSocketDebuggerUrl === "string") {
+                return entry.webSocketDebuggerUrl;
+              }
+            }
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // not up yet
+    }
+    await Bun.sleep(100);
+  }
+  return null;
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
 export async function screenshot(
   url: string,
   config: Pick<RegistryConfig, "allowedHosts" | "chromePath"> = loadConfig(),
@@ -114,54 +296,10 @@ export async function screenshot(
     }
   }
 
-  // Vet every redirect hop first; Chrome only ever sees the vetted final URL.
-  let resolved: Awaited<ReturnType<typeof resolveFinalUrl>>;
-  try {
-    resolved = await resolveFinalUrl(url, { allowedHosts: config.allowedHosts }, { resolveHost: options.resolveHost });
-  } catch (error) {
-    if (error instanceof FetchGuardError) {
-      const code: ScreenshotErrorCode = error.code === "timeout" ? "timeout" : "blocked-url";
-      const chain = error.redirectChain ?? [];
-      const evidence: ScreenshotEvidenceEntry[] = chain.length > 0
-        ? chain.map((entry) => ({ url: entry, status: null, note: error.message }))
-        : [{ url, status: null, note: error.message }];
-      return { ok: false, code, message: error.message, evidence, redirectChain: [...chain] };
-    }
-    return { ok: false, code: "blocked-url", message: errorMessage(error), evidence: [{ url, status: null, note: errorMessage(error) }], redirectChain: [] };
-  }
-  const validated = new URL(resolved.finalUrl);
-  const pinArg = hostResolverRuleArg(validated.hostname, resolved.validatedIps);
-  const hostResolverPinned = pinArg !== undefined;
-  const pinNote = hostResolverPinned
-    ? undefined
-    : `DNS pin skipped for ${validated.hostname}: no validated IPv4 address (loopback, IP literal, or IPv6-only host)`;
-
-  const chrome = findChrome(config);
-  if (chrome === null) {
-    return {
-      ok: false,
-      code: "browser-missing",
-      message:
-        "No Chrome/Chromium executable found (looked for config.chromePath, then " +
-        CHROME_CANDIDATE_NAMES.join(", ") +
-        " on PATH). Set the SHADCN_REGISTRY_CHROME_PATH environment variable " +
-        "(or chromePath in shadcn-registry.config.json / config) to a Chrome or " +
-        "Chromium binary. This server never downloads a browser.",
-    };
-  }
-
   const width = clampInt(options.width, DEFAULT_WIDTH, 320, 2560);
-  let height = clampInt(options.height, DEFAULT_HEIGHT, 200, 2160);
+  const height = clampInt(options.height, DEFAULT_HEIGHT, 200, 2160);
   const dark = options.dark ?? false;
   const fullPage = options.fullPage ?? false;
-  let fullPageApplied = false;
-  if (fullPage) {
-    // Direct spawn has no full-page capture flag; a very tall window is the
-    // only mechanism available, so the enlarged viewport is reported via
-    // fullPageApplied rather than pretending to stitch a full page.
-    height = Math.min(8000, Math.max(height, 4000));
-    fullPageApplied = true;
-  }
   const waitMs = clampInt(options.waitMs, DEFAULT_WAIT_MS, 0, 15000);
   const timeoutMs =
     options.timeoutMs !== undefined &&
@@ -169,173 +307,470 @@ export async function screenshot(
     options.timeoutMs > 0
       ? Math.round(options.timeoutMs)
       : DEFAULT_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const overallDeadline = startedAt + timeoutMs;
 
-  const dir = join(tmpdir(), "shadcn-registry-shots");
+  const deadlineController = new AbortController();
+  let rejectDeadline: (error: Error) => void = () => undefined;
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    rejectDeadline = reject;
+  });
+  // Races subscribe later (or never, during the launch poll); keep a
+  // no-op handler attached so the deadline rejection is never unhandled.
+  deadlinePromise.catch(() => undefined);
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort();
+    rejectDeadline(new ScreenshotTimeout(timeoutMs, url));
+  }, timeoutMs);
+  const withDeadline = <T>(promise: Promise<T>): Promise<T> =>
+    Promise.race([promise, deadlinePromise]);
+
+  const blockedAttempts: BlockedAttempt[] = [];
+  const blockedSeen = new Set<string>();
+  const recordBlocked = (attempt: BlockedAttempt): void => {
+    const key = `${attempt.url}\0${attempt.resourceType ?? ""}`;
+    if (blockedSeen.has(key)) return;
+    blockedSeen.add(key);
+    blockedAttempts.push(attempt);
+  };
+  const blockedEvidence = (): ScreenshotEvidenceEntry[] =>
+    blockedAttempts.map((attempt) => ({
+      url: attempt.url,
+      status: null,
+      note: attempt.reason ?? "blocked by fetch guard",
+    }));
+
+  let proc: ReturnType<typeof Bun.spawn> | undefined;
+  let client: CdpClient | undefined;
+  let stderrText = "";
+  const profileDir = join(tmpdir(), "shadcn-registry-shots", `profile-${randomUUID()}`);
+
   try {
-    await mkdir(dir, { recursive: true });
-  } catch (error) {
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Could not create screenshot temp directory ${dir}: ${errorMessage(error)}`,
-    };
-  }
-  const pngPath = join(dir, `${randomUUID()}.png`);
+    // Vet the initial URL before spending a browser launch on it. Guard
+    // codes pass through unchanged; blocked-url stays blocked-url.
+    let initialUrl: URL;
+    try {
+      initialUrl = await validateRequestUrl(
+        url,
+        { allowedHosts: config.allowedHosts },
+        options.resolveHost,
+        { signal: deadlineController.signal },
+      );
+    } catch (error) {
+      if (error instanceof FetchGuardError) {
+        recordBlocked({ url, reason: error.message });
+        return {
+          ok: false,
+          code: error.code,
+          message: error.message,
+          evidence: [{ url, status: null, note: error.message }],
+          blockedAttempts: [...blockedAttempts],
+        };
+      }
+      throw error;
+    }
 
-  const argv: string[] = [
-    chrome,
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--hide-scrollbars",
-    "--force-device-scale-factor=1",
-    `--window-size=${width}x${height}`,
-    `--virtual-time-budget=${waitMs + 5000}`,
-    // Chrome 159 ignores --force-prefers-color-scheme (matchMedia stays
-    // light, captures byte-identical); --force-dark-mode is the flag that
-    // actually flips prefers-color-scheme there (proven by dump-dom probe,
-    // combined flags still match dark). Pass both for other builds.
-    ...(dark
-      ? ["--force-dark-mode", "--force-prefers-color-scheme=dark"]
-      : []),
-    ...(options.extraChromeArgs ?? []),
-    ...(pinArg !== undefined ? [pinArg] : []),
-    `--screenshot=${pngPath}`,
-    "--",
-    validated.href,
-  ];
-
-  let proc: ReturnType<typeof Bun.spawn>;
-  try {
-    proc = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe" });
-  } catch (error) {
-    const message = errorMessage(error);
-    if (/ENOENT|not found|No such file/i.test(message)) {
+    const chrome = findChrome(config);
+    if (chrome === null) {
       return {
         ok: false,
         code: "browser-missing",
         message:
-          `Chrome executable ${chrome} could not be spawned (${message}). ` +
-          "Set SHADCN_REGISTRY_CHROME_PATH (or chromePath in config) to a valid " +
-          "Chrome/Chromium binary.",
+          "No Chrome/Chromium executable found (looked for config.chromePath, then " +
+          CHROME_CANDIDATE_NAMES.join(", ") +
+          " on PATH). Set the SHADCN_REGISTRY_CHROME_PATH environment variable " +
+          "(or chromePath in shadcn-registry.config.json / config) to a Chrome or " +
+          "Chromium binary. This server never downloads a browser.",
+      };
+    }
+
+    const dir = join(tmpdir(), "shadcn-registry-shots");
+    try {
+      await mkdir(dir, { recursive: true });
+      await mkdir(profileDir, { recursive: true });
+    } catch (error) {
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: `Could not create screenshot temp directory ${dir}: ${errorMessage(error)}`,
+      };
+    }
+    const pngPath = join(dir, `${randomUUID()}.png`);
+
+    // Launch Chrome with a loopback DevTools port. The free-port probe can
+    // lose a race locally, so a failed launch is retried once.
+    let launched = false;
+    let lastLaunchError = "";
+    for (let attempt = 0; attempt < 2 && !launched; attempt++) {
+      if (Date.now() >= overallDeadline) {
+        throw new ScreenshotTimeout(timeoutMs, initialUrl.href);
+      }
+      const port = await freePort();
+      const argv: string[] = [
+        chrome,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--hide-scrollbars",
+        "--force-device-scale-factor=1",
+        `--window-size=${width}x${height}`,
+        `--remote-debugging-port=${port}`,
+        "--remote-debugging-address=127.0.0.1",
+        `--user-data-dir=${profileDir}`,
+        ...(options.extraChromeArgs ?? []),
+        "about:blank",
+      ];
+      stderrText = "";
+      try {
+        proc = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe" });
+      } catch (error) {
+        const message = errorMessage(error);
+        if (/ENOENT|not found|No such file/i.test(message)) {
+          return {
+            ok: false,
+            code: "browser-missing",
+            message:
+              `Chrome executable ${chrome} could not be spawned (${message}). ` +
+              "Set SHADCN_REGISTRY_CHROME_PATH (or chromePath in config) to a valid " +
+              "Chrome/Chromium binary.",
+          };
+        }
+        lastLaunchError = `Could not spawn Chrome (${chrome}) for ${initialUrl.href}: ${message}`;
+        proc = undefined;
+        continue;
+      }
+      const currentProc = proc;
+      let exited = false;
+      void currentProc.exited.then(
+        () => {
+          exited = true;
+        },
+        () => {
+          exited = true;
+        },
+      );
+      void (async () => {
+        try {
+          if (currentProc.stderr && typeof currentProc.stderr !== "number") {
+            const reader = (currentProc.stderr as ReadableStream<Uint8Array>).getReader();
+            const decoder = new TextDecoder();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value !== undefined) {
+                stderrText = (stderrText + decoder.decode(value, { stream: true })).slice(-8000);
+              }
+            }
+          }
+        } catch {
+          // best effort diagnostics only
+        }
+      })();
+      const pollDeadline = Math.min(Date.now() + CDP_POLL_MS, overallDeadline);
+      const wsUrl = await pollForTarget(port, () => exited, pollDeadline);
+      if (wsUrl !== null) {
+        try {
+          client = await withDeadline(connectCdp(wsUrl));
+          launched = true;
+          break;
+        } catch (error) {
+          if (error instanceof ScreenshotTimeout) throw error;
+          lastLaunchError = `Chrome DevTools connection failed for ${initialUrl.href}: ${errorMessage(error)}${snippet(stderrText)}`;
+        }
+      } else if (Date.now() >= overallDeadline) {
+        throw new ScreenshotTimeout(timeoutMs, initialUrl.href);
+      } else {
+        lastLaunchError = exited
+          ? `Chrome exited before opening its DevTools port for ${initialUrl.href}${snippet(stderrText)}`
+          : `Chrome did not open its DevTools port within ${CDP_POLL_MS}ms for ${initialUrl.href}${snippet(stderrText)}`;
+      }
+      try {
+        currentProc.kill("SIGKILL");
+      } catch {
+        try {
+          currentProc.kill("SIGTERM");
+        } catch {
+          // already exited
+        }
+      }
+      proc = undefined;
+      client = undefined;
+    }
+    if (!launched || client === undefined) {
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: lastLaunchError || `Chrome could not be launched for ${initialUrl.href}`,
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+    const cdp = client;
+
+    // In-browser interception: pause every request, vet it with the same
+    // rules as the fetch lane, then continue or fail it before connect.
+    cdp.on("Fetch.requestPaused", (params) => {
+      void (async () => {
+        const requestId = params.requestId;
+        const request = recordOf(params.request);
+        const requestUrl = typeof request.url === "string" ? request.url : "";
+        const resourceType =
+          typeof params.resourceType === "string" ? params.resourceType : undefined;
+        try {
+          await validateRequestUrl(
+            requestUrl,
+            { allowedHosts: config.allowedHosts },
+            options.resolveHost,
+            { signal: deadlineController.signal },
+          );
+          await cdp.send("Fetch.continueRequest", { requestId });
+        } catch (error) {
+          recordBlocked({
+            url: requestUrl,
+            ...(resourceType !== undefined ? { resourceType } : {}),
+            reason: errorMessage(error),
+          });
+          try {
+            await cdp.send("Fetch.failRequest", {
+              requestId,
+              errorReason: "BlockedByClient",
+            });
+          } catch {
+            // the browser may already be gone (overall timeout)
+          }
+        }
+      })();
+    });
+
+    // Last committed main-frame URL. A blocked in-page navigation (meta
+    // refresh) lands on a chrome-error page; the committed URL is the
+    // honest finalUrl for the page the user asked for.
+    let lastCommittedMainUrl: string | undefined;
+    cdp.on("Page.frameNavigated", (params) => {
+      const frame = recordOf(params.frame);
+      if (
+        frame.parentId === undefined &&
+        typeof frame.url === "string" &&
+        /^(https?|data):/.test(frame.url)
+      ) {
+        lastCommittedMainUrl = frame.url;
+      }
+    });
+
+    let loadFired = false;
+    let resolveLoad: () => void = () => undefined;
+    const loadPromise = new Promise<void>((resolve) => {
+      resolveLoad = resolve;
+    });
+    cdp.on("Page.loadEventFired", () => {
+      loadFired = true;
+      resolveLoad();
+    });
+
+    await withDeadline(cdp.send("Page.enable"));
+    try {
+      await withDeadline(cdp.send("Network.enable"));
+    } catch (error) {
+      if (error instanceof ScreenshotTimeout) throw error;
+      // Network events are optional diagnostics; interception does not need them.
+    }
+    await withDeadline(cdp.send("Runtime.enable"));
+    await withDeadline(
+      cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      }),
+    );
+    await withDeadline(
+      cdp.send("Emulation.setEmulatedMedia", {
+        media: "",
+        features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }],
+      }),
+    );
+    await withDeadline(
+      cdp.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }),
+    );
+
+    const navigateResult = recordOf(
+      await withDeadline(cdp.send("Page.navigate", { url: initialUrl.href })),
+    );
+    const errorText =
+      typeof navigateResult.errorText === "string" ? navigateResult.errorText : "";
+    if (errorText !== "") {
+      const documentBlocked = blockedAttempts.some((a) => a.resourceType === "Document");
+      if (errorText.includes("ERR_BLOCKED_BY_CLIENT") || documentBlocked) {
+        if (blockedAttempts.length === 0) {
+          recordBlocked({ url: initialUrl.href, resourceType: "Document", reason: errorText });
+        }
+        return {
+          ok: false,
+          code: "blocked-url",
+          message: `Navigation to ${initialUrl.href} was blocked by the fetch guard (${errorText})`,
+          evidence: blockedEvidence(),
+          blockedAttempts: [...blockedAttempts],
+        };
+      }
+      if (
+        errorText.includes("ERR_TIMED_OUT") ||
+        errorText.includes("ERR_CONNECTION_TIMED_OUT")
+      ) {
+        return {
+          ok: false,
+          code: "timeout",
+          message: `Navigation to ${initialUrl.href} timed out (${errorText})`,
+          evidence: blockedEvidence(),
+          blockedAttempts: [...blockedAttempts],
+        };
+      }
+      if (/ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_CONNECTION|ERR_FAILED|ERR_INVALID|ERR_ABORTED|ERR_HTTP/.test(errorText)) {
+        return {
+          ok: false,
+          code: "http-error",
+          message: `Navigation to ${initialUrl.href} failed (${errorText})`,
+          evidence: blockedEvidence(),
+          blockedAttempts: [...blockedAttempts],
+        };
+      }
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: `Navigation to ${initialUrl.href} failed (${errorText})${snippet(stderrText)}`,
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+
+    if (!loadFired) {
+      const loaded = await withDeadline(
+        Promise.race([
+          loadPromise.then(() => true),
+          Bun.sleep(LOAD_WAIT_MS).then(() => false),
+        ]),
+      );
+      loadFired = loaded;
+    }
+    if (waitMs > 0) {
+      await withDeadline(Bun.sleep(waitMs));
+    }
+
+    let finalUrl = initialUrl.href;
+    try {
+      const evaluated = recordOf(
+        await withDeadline(
+          cdp.send("Runtime.evaluate", {
+            expression: "location.href",
+            returnByValue: true,
+          }),
+        ),
+      );
+      const value = recordOf(evaluated.result).value;
+      if (typeof value === "string" && /^(https?|data):/.test(value)) finalUrl = value;
+      else if (lastCommittedMainUrl !== undefined) finalUrl = lastCommittedMainUrl;
+    } catch (error) {
+      if (error instanceof ScreenshotTimeout) throw error;
+      // fall back to the last committed main-frame URL, else the navigated URL
+      if (lastCommittedMainUrl !== undefined) finalUrl = lastCommittedMainUrl;
+    }
+
+    const shot = recordOf(
+      await withDeadline(
+        cdp.send("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: fullPage,
+          fromSurface: true,
+        }),
+      ),
+    );
+    const data = shot.data;
+    if (typeof data !== "string" || data === "") {
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: `Chrome returned no screenshot data for ${initialUrl.href}${snippet(stderrText)}`,
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+    const png = Buffer.from(data, "base64");
+    const isPng =
+      png.length >= PNG_MAGIC.length && PNG_MAGIC.every((byte, index) => png[index] === byte);
+    if (!isPng) {
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: `Chrome screenshot for ${initialUrl.href} is not a valid PNG (${png.length} bytes)${snippet(stderrText)}`,
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+    try {
+      await writeFile(pngPath, png);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "screenshot-unavailable",
+        message: `Could not write screenshot PNG at ${pngPath} for ${initialUrl.href}: ${errorMessage(error)}`,
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+
+    return {
+      ok: true,
+      value: {
+        pngPath,
+        bytes: png.length,
+        finalUrl,
+        width,
+        height,
+        theme: dark ? "dark" : "light",
+        settled: loadFired,
+        fullPageApplied: fullPage,
+        blockedAttempts: [...blockedAttempts],
+      },
+    };
+  } catch (error) {
+    if (error instanceof ScreenshotTimeout) {
+      return {
+        ok: false,
+        code: "timeout",
+        message: `${error.message}${snippet(stderrText)}`,
+        evidence: blockedEvidence(),
+        blockedAttempts: [...blockedAttempts],
+      };
+    }
+    if (error instanceof FetchGuardError) {
+      return {
+        ok: false,
+        code: error.code,
+        message: error.message,
+        evidence: [{ url, status: error.status ?? null, note: error.message }],
+        blockedAttempts: [...blockedAttempts],
       };
     }
     return {
       ok: false,
       code: "screenshot-unavailable",
-      message: `Could not spawn Chrome (${chrome}) for ${validated.href}: ${message}`,
-    };
-  }
-
-  const stderrPromise: Promise<string> = (async () => {
-    try {
-      if (proc.stderr && typeof proc.stderr !== "number")
-        return await new Response(proc.stderr).text();
-    } catch {
-      // best effort diagnostics only
-    }
-    return "";
-  })();
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // already exited
-    }
-  }, timeoutMs);
-
-  let exitCode: number;
-  try {
-    exitCode = await proc.exited;
-  } catch (error) {
-    clearTimeout(timer);
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Chrome process failed for ${validated.href}: ${errorMessage(error)}${snippet(await stderrPromise)}`,
+      message: `Chrome screenshot failed for ${url}: ${errorMessage(error)}${snippet(stderrText)}`,
+      blockedAttempts: [...blockedAttempts],
     };
   } finally {
-    clearTimeout(timer);
-  }
-  const stderr = await stderrPromise;
-
-  if (timedOut) {
-    return {
-      ok: false,
-      code: "timeout",
-      message: `Chrome screenshot timed out after ${timeoutMs}ms for ${validated.href}${snippet(stderr)}`,
-    };
-  }
-
-  let bytes: number;
-  try {
-    bytes = (await stat(pngPath)).size;
-  } catch (error) {
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Chrome exited ${exitCode} without producing a PNG at ${pngPath} for ${validated.href} (${errorMessage(error)})${snippet(stderr)}`,
-    };
-  }
-
-  if (bytes < PNG_MAGIC.length) {
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Chrome output at ${pngPath} is not a valid PNG (${bytes} bytes, exit ${exitCode}) for ${validated.href}${snippet(stderr)}`,
-    };
-  }
-
-  let head: Buffer;
-  try {
-    const handle = await open(pngPath, "r");
+    clearTimeout(deadlineTimer);
     try {
-      head = Buffer.alloc(PNG_MAGIC.length);
-      await handle.read(head, 0, PNG_MAGIC.length, 0);
-    } finally {
-      await handle.close();
+      client?.close();
+    } catch {
+      // already closed
     }
-  } catch (error) {
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Could not read Chrome output at ${pngPath} (${errorMessage(error)})${snippet(stderr)}`,
-    };
+    if (proc !== undefined) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // already exited
+        }
+      }
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
   }
-
-  const isPng = PNG_MAGIC.every((byte, index) => head[index] === byte);
-  if (!isPng) {
-    const hex = Array.from(head).map((byte) => byte.toString(16).padStart(2, "0")).join(" ");
-    return {
-      ok: false,
-      code: "screenshot-unavailable",
-      message: `Chrome output at ${pngPath} is not a valid PNG (magic bytes ${hex}, ${bytes} bytes, exit ${exitCode}) for ${validated.href}${snippet(stderr)}`,
-    };
-  }
-
-  // settled: Chrome exited cleanly and produced a substantive PNG within the
-  // virtual-time budget. A valid PNG with a dirty exit is still returned,
-  // flagged settled:false so the caller knows the frame may be mid-animation.
-  const settled = exitCode === 0 && bytes > 1024;
-
-  return {
-    ok: true,
-    value: {
-      pngPath,
-      bytes,
-      // Only the vetted final URL was handed to Chrome.
-      finalUrl: validated.href,
-      redirectChain: [...resolved.redirectChain],
-      hostResolverPinned,
-      ...(pinNote !== undefined ? { pinNote } : {}),
-      width,
-      height,
-      theme: dark ? "dark" : "light",
-      settled,
-      fullPageApplied,
-    },
-  };
 }

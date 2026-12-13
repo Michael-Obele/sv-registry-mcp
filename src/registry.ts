@@ -84,6 +84,7 @@ export interface DiscoverOptions {
   maxJsonCandidates?: number;
   maxProbes?: number;
   deadlineMs?: number;
+  _budget?: ProbeBudget;
 }
 
 export const DEFAULT_DISCOVER_MAX_JSON_CANDIDATES = 10;
@@ -121,7 +122,12 @@ export function clearRegistryCache(): void {
 
 function configFingerprint(config: RegistryConfig): string {
   const namespaces = Object.entries(config.namespaces).sort(([a], [b]) => (a < b ? -1 : 1));
-  return JSON.stringify({ allowedHosts: [...(config.allowedHosts ?? [])].sort(), namespaces });
+  return JSON.stringify({
+    allowedHosts: [...(config.allowedHosts ?? [])].sort(),
+    namespaces,
+    maxIndexBytes: config.maxIndexBytes,
+    maxPageBytes: config.maxPageBytes,
+  });
 }
 
 function indexCacheKey(indexUrl: string, config: RegistryConfig): string {
@@ -164,10 +170,11 @@ function cachePutDiscover(rawUrl: string, value: DiscoverResult, config: Registr
   discoverCache.set(discoverCacheKey(rawUrl, config), { expiresAt: Date.now() + CACHE_TTL_MS, value });
 }
 
-interface ProbeBudget {
-  count: number;
+export interface ProbeBudget {
+  remaining: number;
+  tried: Set<string>;
+  deadline: number;
   maxProbes: number;
-  deadlineAt: number;
   truncated: boolean;
   maxJsonCandidates: number;
 }
@@ -180,27 +187,31 @@ interface ProbeContext {
   budget: ProbeBudget;
 }
 
-function newBudget(options: DiscoverOptions = {}): ProbeBudget {
+export function createProbeBudget(options: DiscoverOptions = {}): ProbeBudget {
+  const maxProbes = options.maxProbes ?? DEFAULT_DISCOVER_MAX_PROBES;
   return {
-    count: 0,
-    maxProbes: options.maxProbes ?? DEFAULT_DISCOVER_MAX_PROBES,
-    deadlineAt: Date.now() + (options.deadlineMs ?? DEFAULT_DISCOVER_DEADLINE_MS),
+    remaining: maxProbes,
+    tried: new Set<string>(),
+    deadline: Date.now() + (options.deadlineMs ?? DEFAULT_DISCOVER_DEADLINE_MS),
+    maxProbes,
     truncated: false,
     maxJsonCandidates: options.maxJsonCandidates ?? DEFAULT_DISCOVER_MAX_JSON_CANDIDATES,
   };
 }
 
 function newContext(config: RegistryConfig, evidence: EvidenceEntry[] = [], budget?: ProbeBudget): ProbeContext {
-  return { config, evidence, tried: new Set<string>(), lastError: null, budget: budget ?? newBudget() };
+  const effective = budget ?? createProbeBudget();
+  return { config, evidence, tried: effective.tried, lastError: null, budget: effective };
 }
 
 // Returns true when a probe fetch may proceed; marks truncation otherwise.
+// Every attempt (including retries) rechecks budget and deadline here.
 function budgetAllow(ctx: ProbeContext): boolean {
-  if (Date.now() > ctx.budget.deadlineAt || ctx.budget.count >= ctx.budget.maxProbes) {
+  if (Date.now() > ctx.budget.deadline || ctx.budget.remaining <= 0) {
     ctx.budget.truncated = true;
     return false;
   }
-  ctx.budget.count += 1;
+  ctx.budget.remaining -= 1;
   return true;
 }
 
@@ -457,7 +468,8 @@ async function probeOrigin(
   tried: Set<string>,
   opts: { prefixes?: string[]; budget?: ProbeBudget } = {},
 ): Promise<ProbeHit | null> {
-  const ctx: ProbeContext = { config, evidence, tried, lastError: null, budget: opts.budget ?? newBudget() };
+  const budget = opts.budget ?? createProbeBudget();
+  const ctx: ProbeContext = { config, evidence, tried: budget.tried, lastError: null, budget };
   const candidates: string[] = [];
   const seen = new Set<string>();
   const push = (u: string) => { if (!seen.has(u)) { seen.add(u); candidates.push(u); } };
@@ -534,7 +546,7 @@ export async function discover(
   const cached = cacheGetDiscover(urlStr, config);
   if (cached !== undefined) return { ok: true, value: cached };
 
-  const ctx = newContext(config, [], newBudget(options));
+  const ctx = newContext(config, [], options._budget ?? createProbeBudget(options));
   let itemOnly: { itemUrl: string } | null = null;
 
   // Protocol step 1: a direct .json URL may be an index or a single item.
@@ -625,8 +637,8 @@ export async function discover(
   if (!parsed.pathname.endsWith(".json")) {
     let pageText: string | null = null;
     let pageFinalUrl = urlStr;
-    if (!budgetAllow(ctx)) { /* budget exhausted: skip page scan */ }
-    else for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!budgetAllow(ctx)) break;
       try {
         const page = await fetchText(urlStr, {
           config: guardConfig(config),
@@ -748,6 +760,7 @@ export async function discover(
 export async function fetchIndex(
   baseOrUrl: string,
   config: RegistryConfig = loadConfig(),
+  options: DiscoverOptions = {},
 ): Promise<Result<IndexResult>> {
   let parsed: URL;
   try {
@@ -762,7 +775,8 @@ export async function fetchIndex(
   }
   const urlStr = parsed.href;
 
-  const ctx = newContext(config);
+  const budget = options._budget ?? createProbeBudget(options);
+  const ctx = newContext(config, [], budget);
 
   // Direct index URL.
   if (parsed.pathname.endsWith(".json")) {
@@ -779,7 +793,7 @@ export async function fetchIndex(
     ) {
       const cachedIndex = cacheGetIndex(cachedDiscover.indexUrl, config);
       if (cachedIndex !== undefined) return { ok: true, value: cachedIndex };
-      const retryCtx = newContext(config);
+      const retryCtx = newContext(config, [], budget);
       const hit = await tryIndexUrl(retryCtx, cachedDiscover.indexUrl);
       if (hit !== null) return { ok: true, value: indexResultFromHit(hit) };
       return {
@@ -816,7 +830,7 @@ export async function fetchIndex(
   if (hit !== null) return { ok: true, value: indexResultFromHit(hit) };
 
   // Full discovery fallback (page scan, directory links, custom same-origin index).
-  const discovered = await discover(urlStr, config);
+  const discovered = await discover(urlStr, config, { _budget: budget });
   if (!discovered.ok) return discovered;
   const value = discovered.value;
   if (value.shape === "directory") {

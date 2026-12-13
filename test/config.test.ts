@@ -231,6 +231,15 @@ describe("screenshotDerivations and per-request overrides", () => {
     expect(applyScreenshotDerivation("/preview/{name}", "my item")).toBe("/preview/my%20item");
   });
 
+  test("screenshotDerivations keys are normalized to lowercase in loadConfig", () => {
+    const config = loadConfig({
+      cwd: tempDir(),
+      env: {},
+      overrides: { screenshotDerivations: { "EXAMPLE.COM": "/preview/{name}", "Docs.Example": "/d/{name}" } },
+    });
+    expect(config.screenshotDerivations).toEqual({ "example.com": "/preview/{name}", "docs.example": "/d/{name}" });
+  });
+
   test("bundledExampleBase respects the bundledExamples flag", () => {
     expect(bundledExampleBase("official", { bundledExamples: true })).toBe("https://www.shadcn-svelte.com");
     expect(bundledExampleBase("official", { bundledExamples: false })).toBeUndefined();

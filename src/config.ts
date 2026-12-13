@@ -42,6 +42,16 @@ export function screenshotDerivationTemplate(config: Pick<RegistryConfig, "scree
   return config.screenshotDerivations[hostname.toLowerCase()];
 }
 
+function normalizeDerivationKeys(
+  derivations: Record<string, string>,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [host, template] of Object.entries(derivations)) {
+    normalized[host.trim().toLowerCase()] = template;
+  }
+  return normalized;
+}
+
 export function applyScreenshotDerivation(template: string, name: string): string {
   return template.split("{name}").join(encodeURIComponent(name));
 }
@@ -330,6 +340,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RegistryConfig {
     namespaces: { ...parsed.namespaces },
     allowedHosts:
       parsed.allowedHosts !== undefined ? [...parsed.allowedHosts] : undefined,
-    screenshotDerivations: { ...parsed.screenshotDerivations },
+    screenshotDerivations: normalizeDerivationKeys(parsed.screenshotDerivations),
   };
 }

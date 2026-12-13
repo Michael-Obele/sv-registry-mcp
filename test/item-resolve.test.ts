@@ -17,6 +17,7 @@ let bBase = "";
 let namespaceBase = "";
 let cycleBase = "";
 let brokenBase = "";
+let diamondBase = "";
 let fallbackBase = "";
 
 let svItemText = "";
@@ -238,8 +239,23 @@ beforeAll(async () => {
     files: [{ content: 42, target: "x.ts", type: "registry:component" }],
   });
   brokenItems.set("badtitle", makeItem("badtitle", { title: 123 }));
+  brokenItems.set("badcategories", makeItem("badcategories", { categories: "oops" }));
+  brokenItems.set("badfiletype", makeItem("badfiletype", { files: [{ content: "x", type: 123, target: "x.ts" }] }));
+  brokenItems.set("badfiletarget", makeItem("badfiletarget", { files: [{ content: "x", type: "registry:component", target: 123 }] }));
+  brokenItems.set("baddescription", makeItem("baddescription", { description: 42 }));
+  brokenItems.set("badauthor", makeItem("badauthor", { author: 42 }));
+  brokenItems.set("baddocs", makeItem("baddocs", { docs: 42 }));
+  brokenItems.set("badtype", makeItem("badtype", { type: 123 }));
   brokenItems.set("schemabad", makeItem("schemabad", { $schema: "https://example.com/other.json" }));
   brokenBase = makeRServer(brokenItems).base;
+
+  const diamondItems = new Map<string, Record<string, unknown>>([
+    ["root", makeItem("root", { registryDependencies: ["a", "b"] })],
+    ["a", makeItem("a", { registryDependencies: ["c"] })],
+    ["b", makeItem("b", { registryDependencies: ["c"] })],
+    ["c", makeItem("c")],
+  ]);
+  diamondBase = makeRServer(diamondItems).base;
 
   // Index claims r-shape, but the item is only served at the official path.
   const fallbackServer = Bun.serve({
@@ -412,6 +428,41 @@ describe("fetchItem", () => {
     expect(result.message).toContain("title");
   });
 
+  test("wrong-typed categories/file.type/file.target/description/author/docs/type fail invalid-item naming the field", async () => {
+    const cases: Array<[string, string]> = [
+      ["badcategories", "categories"],
+      ["badfiletype", "file.type"],
+      ["badfiletarget", "file.target"],
+      ["baddescription", "description"],
+      ["badauthor", "author"],
+      ["baddocs", "docs"],
+      ["badtype", "type"],
+    ];
+    for (const [name, field] of cases) {
+      const result = await fetchItem(brokenBase, name, testConfig());
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error(`expected failure for ${name}`);
+      expect(result.code).toBe("invalid-item");
+      expect(result.message).toContain(field);
+      expect(result.triedCandidates?.length).toBeGreaterThan(0);
+      expect(result.shapeAssumed).toBeDefined();
+    }
+  });
+
+  test("failure results carry triedCandidates and shapeAssumed", async () => {
+    clearItemCache();
+    const result = await fetchItem(svBase, "does-not-exist", testConfig());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.triedCandidates).toHaveLength(2);
+    expect(result.shapeAssumed).toBe("r-index");
+
+    const direct = await fetchItemFromUrl(`${svBase}/r/does-not-exist.json`, testConfig());
+    expect(direct.ok).toBe(false);
+    if (direct.ok) throw new Error("expected direct failure");
+    expect(direct.triedCandidates).toEqual([{ url: `${svBase}/r/does-not-exist.json`, status: 404 }]);
+    expect(direct.shapeAssumed).toBe("r-index");
+  });
   test("unexpected $schema adds a schema-mismatch warning", async () => {
     const item = unwrap(await fetchItem(brokenBase, "schemabad", testConfig()));
     expect(item.warnings).toContain("schema-mismatch:https://example.com/other.json");
@@ -505,6 +556,15 @@ describe("resolveItem", () => {
     expect(plan.targetFiles).toContainEqual({ target: "cycle-b.ts", fromItem: "cycle-b" });
   });
 
+  test("diamond dependency is recorded once as shared, not a cycle", async () => {
+    const plan = unwrap(await resolveItem(diamondBase, "root", testConfig()));
+    const cRecords = plan.resolvedRegistryDependencies.filter((r) => r.dep === "c");
+    expect(cRecords).toHaveLength(1);
+    expect(cRecords[0]?.via).not.toBe("cycle");
+    expect(cRecords[0]?.note).not.toBe("cycle");
+    expect([...plan.items.map((i) => i.name)].sort()).toEqual(["a", "b", "c", "root"]);
+    expect(plan.unresolved).toEqual([]);
+  });
   test("records the cycle back-edge with via cycle", async () => {
     const plan = unwrap(await resolveItem(cycleBase, "cycle-a", testConfig()));
     expect(plan.resolvedRegistryDependencies).toContainEqual(

@@ -159,7 +159,7 @@ function isBlockedIpv4(octets: number[]): boolean {
   return false;
 }
 
-function isBlockedIp(ip: string): boolean {
+export function isBlockedIp(ip: string): boolean {
   const cleaned = ip.startsWith("[") && ip.endsWith("]") ? ip.slice(1, -1) : ip;
   const ipv4 = parseIpv4(cleaned);
   if (ipv4 !== null) return isBlockedIpv4(ipv4);
@@ -220,6 +220,10 @@ function isLoopbackHostname(hostname: string): boolean {
   return false;
 }
 
+function stripTrailingDot(value: string): string {
+  return value.endsWith(".") ? value.slice(0, -1) : value;
+}
+
 function hostnameOf(url: URL): string {
   let hostname = url.hostname.toLowerCase();
   if (hostname.startsWith("[") && hostname.endsWith("]")) {
@@ -254,9 +258,9 @@ function parseAllowedEntry(raw: string): AllowedEntry | null {
       return null;
     }
   }
-  // Strip any path/query/fragment from bare host[:port] entries.
-  const cut = value.search(/[/?#]/);
-  if (cut !== -1) value = value.slice(0, cut);
+  // Bare entries carrying a path, query or fragment fail closed: they
+  // never match (previously the path was silently stripped).
+  if (/[/?#]/.test(value)) return null;
   let wildcard = false;
   if (value.startsWith("*.")) {
     wildcard = true;
@@ -276,12 +280,12 @@ function parseAllowedEntry(raw: string): AllowedEntry | null {
   const colonCount = value.split(":").length - 1;
   if (colonCount === 1) {
     const separator = value.indexOf(":");
-    const host = value.slice(0, separator);
+    const host = stripTrailingDot(value.slice(0, separator));
     const port = Number(value.slice(separator + 1));
     if (host === "" || !Number.isInteger(port)) return null;
     return { host, port, wildcard };
   }
-  return { host: value, wildcard };
+  return { host: stripTrailingDot(value), wildcard };
 }
 
 function allowedHostMatches(
@@ -294,9 +298,16 @@ function allowedHostMatches(
   return allowedHosts.some((raw) => {
     const entry = parseAllowedEntry(raw);
     if (entry === null) return false;
-    const hostMatches = entry.wildcard
-      ? hostname !== entry.host && hostname.endsWith(`.${entry.host}`)
-      : entry.host === hostname;
+    let hostMatches: boolean;
+    if (entry.wildcard) {
+      // Single-label wildcard: *.example.com matches foo.example.com only,
+      // not example.com itself and not a.b.example.com.
+      const suffix = `.${entry.host}`;
+      const label = hostname.endsWith(suffix) ? hostname.slice(0, -suffix.length) : "";
+      hostMatches = label !== "" && !label.includes(".");
+    } else {
+      hostMatches = entry.host === hostname;
+    }
     return hostMatches && (entry.port === undefined || entry.port === effectivePort);
   });
 }
@@ -462,6 +473,47 @@ export async function assertUrlAllowed(
     });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export interface ValidateRequestUrlOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+// Validate one outgoing request URL (used by the screenshot lane's CDP
+// Fetch interception, and available to tests). data:/blob:/about: URLs are
+// inert (no egress) and allowed; everything else goes through the same
+// checks as the fetch lane: parse, no embedded credentials, https-only
+// (http only for allowlisted loopback), allowedHosts, DNS + IP ranges.
+export async function validateRequestUrl(
+  rawUrl: string,
+  config?: FetchGuardConfig,
+  resolveHost?: ResolveHostFn,
+  options: ValidateRequestUrlOptions = {},
+): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw blocked(`Invalid URL "${rawUrl}"`, []);
+  }
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:" || parsed.protocol === "about:") {
+    return parsed;
+  }
+  const controller = new AbortController();
+  const external = options.signal;
+  const onAbort = () => controller.abort();
+  if (external !== undefined) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  try {
+    return await validateHop(rawUrl, { config, resolveHost, signal: controller.signal, chain: [] });
+  } finally {
+    clearTimeout(timer);
+    if (external !== undefined) external.removeEventListener("abort", onAbort);
   }
 }
 

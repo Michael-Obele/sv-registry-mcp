@@ -2,9 +2,11 @@ import * as v from "valibot";
 import { loadConfig, type RegistryConfig } from "./config";
 import { FetchGuardError, fetchText, type FetchGuardConfig } from "./fetch-guard";
 import {
+  createProbeBudget,
   discover,
   fetchIndex,
   itemUrlFor,
+  type ProbeBudget,
   type EvidenceEntry,
   type IndexEntry,
   type RegistryErrorCode,
@@ -20,6 +22,7 @@ export interface FetchItemOptions {
   includeContent?: boolean;
   maxContentBytes?: number;
   requireFiles?: boolean;
+  _budget?: ProbeBudget;
 }
 
 export interface ItemFileDetail {
@@ -101,12 +104,18 @@ export function clearItemCache(): void {
 export const clearItemShapeCache = clearItemCache;
 export const clearFetchItemCache = clearItemCache;
 
-type ErrorResult = {
+export type ErrorResult = {
   ok: false;
   code: RegistryErrorCode;
   message: string;
   evidence?: EvidenceEntry[];
+  triedCandidates?: TriedCandidate[];
+  shapeAssumed?: RegistryShape;
 };
+
+export type ItemResult =
+  | { ok: true; value: ItemDetail }
+  | ErrorResult;
 
 function guardConfig(config: RegistryConfig): FetchGuardConfig {
   return {
@@ -131,7 +140,8 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function errorResult(error: unknown, url: string): ErrorResult {
+function errorResult(error: unknown, url: string, shapeAssumed?: RegistryShape): ErrorResult {
+  const triedCandidates: TriedCandidate[] = [{ url, status: null }];
   if (error instanceof FetchGuardError) {
     return {
       ok: false,
@@ -140,6 +150,8 @@ function errorResult(error: unknown, url: string): ErrorResult {
       evidence: [
         { url, status: error.status ?? null, note: `${error.code}: ${error.message}` },
       ],
+      triedCandidates: [{ url, status: error.status ?? null }],
+      ...(shapeAssumed !== undefined ? { shapeAssumed } : {}),
     };
   }
   const message = error instanceof Error ? error.message : String(error);
@@ -148,6 +160,8 @@ function errorResult(error: unknown, url: string): ErrorResult {
     code: "http-error",
     message,
     evidence: [{ url, status: null, note: `http-error: ${message}` }],
+    triedCandidates,
+    ...(shapeAssumed !== undefined ? { shapeAssumed } : {}),
   };
 }
 
@@ -211,7 +225,7 @@ function normalizeItem(
   sourceUrl: string,
   options: NormalizedOptions,
   shapeAssumed: RegistryShape = "item-only",
-): Result<ItemDetail> {
+): ItemResult {
   const failing = new Set<string>();
 
   if (!isRecord(raw)) {
@@ -233,6 +247,8 @@ function normalizeItem(
           note: "invalid-item: response is not an object",
         },
       ],
+      triedCandidates: [{ url: sourceUrl, status: 200 }],
+      shapeAssumed,
     };
   }
 
@@ -264,12 +280,21 @@ function normalizeItem(
     }
   }
   if (record.title !== undefined && typeof record.title !== "string") failing.add("title");
+  if (record.type !== undefined && typeof record.type !== "string") failing.add("type");
+  if (record.description !== undefined && typeof record.description !== "string") failing.add("description");
+  if (record.author !== undefined && typeof record.author !== "string") failing.add("author");
+  if (record.docs !== undefined && typeof record.docs !== "string") failing.add("docs");
+  const isStringArray = (value: unknown): boolean =>
+    Array.isArray(value) && value.every((entry: unknown) => typeof entry === "string");
+  if (record.categories !== undefined && !isStringArray(record.categories)) failing.add("categories");
+  const metaForCheck = isRecord(record.meta) ? record.meta : undefined;
+  if (metaForCheck?.categories !== undefined && !isStringArray(metaForCheck.categories)) failing.add("categories");
   if (filesValid) {
     for (const entry of rawFilesValue as unknown[]) {
-      if (isRecord(entry) && entry.content !== undefined && typeof entry.content !== "string") {
-        failing.add("files");
-        break;
-      }
+      if (!isRecord(entry)) continue;
+      if (entry.content !== undefined && typeof entry.content !== "string") failing.add("files");
+      if (entry.type !== undefined && typeof entry.type !== "string") failing.add("file.type");
+      if (entry.target !== undefined && typeof entry.target !== "string") failing.add("file.target");
     }
   }
 
@@ -282,6 +307,8 @@ function normalizeItem(
       evidence: [
         { url: sourceUrl, status: 200, note: `invalid-item: failing fields: ${fields}` },
       ],
+      triedCandidates: [{ url: sourceUrl, status: 200 }],
+      shapeAssumed,
     };
   }
 
@@ -368,7 +395,7 @@ async function fetchAndValidate(
   config: RegistryConfig,
   options: NormalizedOptions,
   shapeAssumed: RegistryShape = "item-only",
-): Promise<Result<ItemDetail>> {
+): Promise<ItemResult> {
   let fetched: Awaited<ReturnType<typeof fetchText>>;
   try {
     fetched = await fetchText(itemUrl, {
@@ -376,14 +403,14 @@ async function fetchAndValidate(
       maxBytes: config.maxItemBytes,
     });
   } catch (error) {
-    return errorResult(error, itemUrl);
+    return errorResult(error, itemUrl, shapeAssumed);
   }
   let data: unknown;
   try {
     data = JSON.parse(fetched.text) as unknown;
   } catch (error) {
     const message = `Invalid JSON from ${fetched.finalUrl}: ${error instanceof Error ? error.message : String(error)}`;
-    return { ok: false, code: "invalid-json", message, evidence: [{ url: itemUrl, status: fetched.status, note: `invalid-json: ${message}` }] };
+    return { ok: false, code: "invalid-json", message, evidence: [{ url: itemUrl, status: fetched.status, note: `invalid-json: ${message}` }], triedCandidates: [{ url: itemUrl, status: fetched.status }], shapeAssumed };
   }
   const result = normalizeItem(data, fetched.finalUrl, options, shapeAssumed);
   if (result.ok) {
@@ -396,7 +423,7 @@ export async function fetchItemFromUrl(
   url: string,
   config: RegistryConfig = loadConfig(),
   options: FetchItemOptions = {},
-): Promise<Result<ItemDetail>> {
+): Promise<ItemResult> {
   const trimmed = typeof url === "string" ? url.trim() : "";
   if (!isHttpUrl(trimmed)) {
     return {
@@ -404,6 +431,8 @@ export async function fetchItemFromUrl(
       code: "blocked-url",
       message: `Invalid item URL "${url}"`,
       evidence: [{ url, status: null, note: `blocked-url: Invalid item URL "${url}"` }],
+      triedCandidates: [{ url, status: null }],
+      shapeAssumed: inferShapeFromUrl(trimmed),
     };
   }
   const href = new URL(trimmed).href;
@@ -438,7 +467,7 @@ export async function fetchItem(
   nameOrEntry: ItemRef,
   config: RegistryConfig = loadConfig(),
   options: FetchItemOptions = {},
-): Promise<Result<ItemDetail>> {
+): Promise<ItemResult> {
   const resolved = splitBaseAndOptions(config, options);
   config = resolved.config;
   options = resolved.options;
@@ -468,6 +497,8 @@ export async function fetchItem(
         code: "invalid-item",
         message: "Invalid registry item request: failing fields: name",
         evidence: [{ url: base, status: null, note: "invalid-item: empty name" }],
+        triedCandidates: [],
+        shapeAssumed: inferShapeFromUrl(base),
       };
     }
     entryLike = { name };
@@ -487,6 +518,8 @@ export async function fetchItem(
       code: "invalid-item",
       message: "Invalid registry item request: failing fields: name",
       evidence: [{ url: base, status: null, note: "invalid-item: missing name" }],
+      triedCandidates: [],
+      shapeAssumed: inferShapeFromUrl(base),
     };
   }
 
@@ -499,10 +532,13 @@ export async function fetchItem(
       code: "blocked-url",
       message: `Invalid URL "${base}"`,
       evidence: [{ url: base, status: null, note: `blocked-url: Invalid URL "${base}"` }],
+      triedCandidates: [],
+      shapeAssumed: inferShapeFromUrl(base),
     };
   }
   void baseUrl;
 
+  const budget = options._budget ?? createProbeBudget();
   const cacheKey = shapeCacheKey(base);
   let effectiveBase = base;
   const primaryFromShape = (shape: RegistryShape): string =>
@@ -519,7 +555,7 @@ export async function fetchItem(
     candidates = dedupe([primaryFromShape(cachedShape), alternateFor(cachedShape)]);
   } else {
     candidates = [];
-    const index = await fetchIndex(base, config);
+    const index = await fetchIndex(base, config, { _budget: budget });
     if (index.ok) {
       shapeCache.set(cacheKey, index.value.shape);
       effectiveBase = index.value.base;
@@ -531,7 +567,7 @@ export async function fetchItem(
         alternateFor(index.value.shape),
       ]);
     } else {
-      const discovered = await discover(base, config);
+      const discovered = await discover(base, config, { _budget: budget });
       if (
         discovered.ok &&
         (discovered.value.shape === "r-index" || discovered.value.shape === "official-index")
@@ -566,7 +602,7 @@ export async function fetchItem(
     }
   }
 
-  let firstFailure: Result<ItemDetail> | null = null;
+  let firstFailure: ItemResult | null = null;
   const triedCandidates: TriedCandidate[] = [];
   for (const candidate of candidates) {
     const assumed = inferShapeFromUrl(candidate);
@@ -585,11 +621,18 @@ export async function fetchItem(
     if (firstFailure === null) firstFailure = result;
   }
 
-  return (
-    firstFailure ?? {
-      ok: false,
-      code: "http-error",
-      message: `Could not fetch item "${entryLike.name}" from ${base}`,
+  if (firstFailure !== null && !firstFailure.ok) {
+    firstFailure.triedCandidates = [...triedCandidates];
+    if (firstFailure.shapeAssumed === undefined) {
+      firstFailure.shapeAssumed = inferShapeFromUrl(candidates[0] ?? base);
     }
-  );
+    return firstFailure;
+  }
+  return {
+    ok: false,
+    code: "http-error",
+    message: `Could not fetch item "${entryLike.name}" from ${base}`,
+    triedCandidates: [...triedCandidates],
+    shapeAssumed: inferShapeFromUrl(candidates[0] ?? base),
+  };
 }
